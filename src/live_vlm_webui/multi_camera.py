@@ -21,14 +21,12 @@ from aiortc.mediastreams import MediaStreamError
 from aiortc.sdp import SessionDescription
 from PIL import Image
 
-from .demo_catalog import demo_catalog, demo_playback_bounds, resolve_demo
-from .local_video_track import LocalVideoTrack
 from .rtsp_track import RTSPVideoTrack
 from .segmentation import SegmentationConfig, SegmentationService, SegmentationUnavailable
 from .temporal_buffer import TemporalConfig
 from .usb_camera import USBVideoTrack, discover_usb_cameras
 from .video_processor import VideoProcessorTrack
-from .vlm_service import VLMService
+from .vlm_service import REASONING_EFFORTS, VLMService
 
 logger = logging.getLogger(__name__)
 ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -41,6 +39,9 @@ VLM_FIELDS = {
     "backend",
     "image_max_edge",
     "temperature",
+    "reasoning_effort",
+    "debug_request",
+    "debug_response",
 }
 
 
@@ -52,6 +53,31 @@ def validate_id(value, name):
     if not isinstance(value, str) or not ID_PATTERN.fullmatch(value):
         raise ValueError(f"{name} must contain 1-64 letters, digits, underscores or hyphens")
     return value
+
+
+def validate_usb_device_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"video[0-9]+", value):
+        raise ValueError("Jetson USB cameras require a device from the USB camera list")
+
+
+def validate_camera_offer(params, source):
+    if not isinstance(params, dict) or params.get("type") != "offer":
+        raise ValueError("A WebRTC offer with type='offer' is required")
+    sdp = params.get("sdp")
+    if not isinstance(sdp, str) or not sdp.strip():
+        raise ValueError("sdp must be a nonempty string")
+    try:
+        description = SessionDescription.parse(sdp)
+        video = [m for m in description.media if m.kind == "video"]
+        if len(video) != 1 or video[0].port == 0:
+            raise ValueError("Offer must contain exactly one active video section")
+        direction = video[0].direction or "sendrecv"
+        allowed = ("sendrecv", "sendonly") if source == "webrtc" else ("recvonly", "sendrecv")
+        if direction not in allowed:
+            raise ValueError("Offer video direction does not match camera source")
+    except (AssertionError, IndexError, TypeError) as exc:
+        raise ValueError("Invalid SDP offer") from exc
+    return sdp
 
 
 def validate_number(value, name, minimum, maximum, integer=False):
@@ -77,6 +103,12 @@ def validate_vlm(value):
                 raise ValueError("vlm.image_max_edge must be 0 or from 128 to 2048")
         elif key == "temperature":
             validate_number(val, key, 0, 2)
+        elif key == "reasoning_effort":
+            if val not in REASONING_EFFORTS:
+                raise ValueError("vlm.reasoning_effort must be empty, none, low, medium or high")
+        elif key in ("debug_request", "debug_response"):
+            if not isinstance(val, bool):
+                raise ValueError(f"vlm.{key} must be a boolean")
         elif not isinstance(val, str) or (key != "api_key" and not val.strip()):
             raise ValueError(f"vlm.{key} must be a nonempty string")
     if "backend" in result and result["backend"] not in ("openai", "edgellm"):
@@ -238,6 +270,7 @@ class MultiCameraVLMService(VLMService):
         if received_unix_ms is None:
             received_unix_ms = time.time() * 1000
         self._on_status(True)
+        self.debug_payloads = {}
         try:
             previous_count = self.total_inferences
             await process()
@@ -258,6 +291,8 @@ class MultiCameraVLMService(VLMService):
             self._result_completed_at = time.perf_counter()
             self._on_result(self.current_response, self.get_metrics())
         finally:
+            # The event owns the sanitized previews. Do not replay on reconnect.
+            self.debug_payloads = {}
             self._on_status(False)
 
     def get_metrics(self):
@@ -311,7 +346,6 @@ class Camera:
     max_latency: float
     temporal: TemporalConfig = field(default_factory=TemporalConfig)
     rtsp_url: str | None = field(default=None, repr=False)
-    demo_id: str | None = None
     usb_device_id: str | None = None
     service: VLMService | None = field(default=None, repr=False)
     state: str = "waiting"
@@ -338,7 +372,6 @@ class Camera:
         return {
             "camera_id": self.camera_id,
             "source": self.source,
-            "demo_id": self.demo_id,
             "usb_device_id": self.usb_device_id,
             "state": self.state,
             "error": self.error,
@@ -409,8 +442,8 @@ class MultiCameraManager:
 
     def __init__(self, defaults_provider: Callable, max_concurrent_inferences=2, max_sessions=4):
         self.defaults_provider = defaults_provider
-        self.demo_max_width, self.demo_max_height = demo_playback_bounds()
         self.sessions = {}
+        self._single_usb_peers = {}
         self.max_sessions = max_sessions
         self.max_concurrent_inferences = max_concurrent_inferences
         self.semaphore = asyncio.Semaphore(max_concurrent_inferences)
@@ -446,9 +479,12 @@ class MultiCameraManager:
             "max_tokens": 512,
             "image_max_edge": 0,
             "temperature": 0.7,
+            "reasoning_effort": "",
         }
         if defaults is not None:
             settings.update({key: getattr(defaults, key, settings.get(key)) for key in VLM_FIELDS})
+        # Capturing data requires explicit opt-in for each new camera session.
+        settings.update(debug_request=False, debug_response=False)
         settings.update(validate_vlm(data.get("vlm", {})))
         process_every = validate_number(
             data.get("process_every", VideoProcessorTrack.process_every_n_frames),
@@ -485,7 +521,6 @@ class MultiCameraManager:
                 "camera_id",
                 "source",
                 "rtsp_url",
-                "demo_id",
                 "usb_device_id",
                 "vlm",
                 "process_every",
@@ -504,8 +539,8 @@ class MultiCameraManager:
             if camera_id in session.cameras:
                 raise ValueError("camera_id values must be unique within a session")
             source = item.get("source", "webrtc")
-            if source not in ("webrtc", "rtsp", "demo", "usb"):
-                raise ValueError("Camera source must be webrtc, rtsp, demo or usb")
+            if source not in ("webrtc", "rtsp", "usb"):
+                raise ValueError("Camera source must be webrtc, rtsp or usb")
             rtsp_url = item.get("rtsp_url")
             if source == "rtsp":
                 if not isinstance(rtsp_url, str):
@@ -515,22 +550,9 @@ class MultiCameraManager:
                     raise ValueError("rtsp_url must be a valid RTSP(S) URL")
             elif rtsp_url is not None:
                 raise ValueError("rtsp_url is only valid for RTSP cameras")
-            demo_id = item.get("demo_id")
-            if source == "demo":
-                try:
-                    resolve_demo(demo_id)
-                except FileNotFoundError as exc:
-                    raise web.HTTPServiceUnavailable(
-                        text=json.dumps({"error": str(exc)}), content_type="application/json"
-                    ) from exc
-            elif demo_id is not None:
-                raise ValueError("demo_id is only valid for demo sources")
             usb_device_id = item.get("usb_device_id")
             if source == "usb":
-                if not isinstance(usb_device_id, str) or not re.fullmatch(
-                    r"video[0-9]+", usb_device_id
-                ):
-                    raise ValueError("Jetson USB cameras require a device from the USB camera list")
+                validate_usb_device_id(usb_device_id)
                 if usb_device_id in usb_devices:
                     raise ValueError("Select a different USB camera for each stream")
                 usb_devices.add(usb_device_id)
@@ -553,10 +575,41 @@ class MultiCameraManager:
                 validate_number(item.get("max_latency", max_latency), "max_latency", 0, 10),
                 temporal=camera_temporal,
                 rtsp_url=rtsp_url,
-                demo_id=demo_id,
                 usb_device_id=usb_device_id,
             )
         return session
+
+    async def _check_usb_available(self, requested):
+        """Check both camera views while holding the same lock used to open devices."""
+        occupied = {
+            camera.usb_device_id
+            for existing in self.sessions.values()
+            for camera in existing.cameras.values()
+            if camera.source == "usb"
+        }
+        if requested & occupied or requested & self._single_usb_peers.keys():
+            raise web.HTTPConflict(
+                text="A selected USB camera is already in use by another session"
+            )
+        available = {
+            camera["device_id"] for camera in await asyncio.to_thread(discover_usb_cameras)
+        }
+        if not requested <= available:
+            raise ValueError(
+                "A selected USB camera is unavailable. Refresh USB cameras and select again"
+            )
+
+    async def open_single_usb(self, device_id, close_peer):
+        async with self._lock:
+            if self._closing:
+                raise web.HTTPServiceUnavailable()
+            await self._check_usb_available({device_id})
+            track = await USBVideoTrack.create(device_id)
+            self._single_usb_peers[device_id] = close_peer
+            return track
+
+    def release_single_usb(self, device_id):
+        self._single_usb_peers.pop(device_id, None)
 
     async def create(self, data):
         session = self.parse_session(data)
@@ -573,23 +626,7 @@ class MultiCameraManager:
                 if camera.source == "usb"
             }
             if requested_usb:
-                occupied_usb = {
-                    camera.usb_device_id
-                    for existing in self.sessions.values()
-                    for camera in existing.cameras.values()
-                    if camera.source == "usb"
-                }
-                if requested_usb & occupied_usb:
-                    raise web.HTTPConflict(
-                        text="A selected USB camera is already in use by another session"
-                    )
-                available_usb = {
-                    camera["device_id"] for camera in await asyncio.to_thread(discover_usb_cameras)
-                }
-                if not requested_usb <= available_usb:
-                    raise ValueError(
-                        "A selected USB camera is unavailable. Refresh USB cameras and select again"
-                    )
+                await self._check_usb_available(requested_usb)
             self.sessions[session.session_id] = session
             tasks = []
             try:
@@ -608,6 +645,7 @@ class MultiCameraManager:
                                     "camera_id": camera.camera_id,
                                     "text": text,
                                     "metrics": metrics,
+                                    **camera.service.debug_payloads,
                                 }
                             ),
                             on_status=lambda is_processing, camera=camera: session.publish(
@@ -621,8 +659,6 @@ class MultiCameraManager:
                         )
                     if camera.source == "rtsp":
                         tasks.append(asyncio.create_task(self._open_rtsp(session, camera)))
-                    elif camera.source == "demo":
-                        tasks.append(asyncio.create_task(self._open_demo(session, camera)))
                     elif camera.source == "usb":
                         tasks.append(asyncio.create_task(self._open_usb(session, camera)))
                 results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -649,14 +685,6 @@ class MultiCameraManager:
 
     async def _open_usb(self, session, camera):
         camera.track = await USBVideoTrack.create(camera.usb_device_id)
-        self._attach(session, camera, camera.track)
-
-    async def _open_demo(self, session, camera):
-        camera.track = await LocalVideoTrack.create(
-            resolve_demo(camera.demo_id),
-            max_width=self.demo_max_width,
-            max_height=self.demo_max_height,
-        )
         self._attach(session, camera, camera.track)
 
     def _attach(self, session, camera, track):
@@ -900,29 +928,13 @@ class MultiCameraManager:
     async def close(self):
         self._closing = True
         async with self._lock:
+            await asyncio.gather(*(close() for close in self._single_usb_peers.values()))
             await asyncio.gather(*[self._close_session(s) for s in self.sessions.values()])
             self.sessions.clear()
             await self.segmentation.close()
 
     async def offer(self, session, camera, params):
-        if not isinstance(params, dict) or params.get("type") != "offer":
-            raise ValueError("A WebRTC offer with type='offer' is required")
-        sdp = params.get("sdp")
-        if not isinstance(sdp, str) or not sdp.strip():
-            raise ValueError("sdp must be a nonempty string")
-        try:
-            description = SessionDescription.parse(sdp)
-            video = [m for m in description.media if m.kind == "video"]
-            if len(video) != 1 or video[0].port == 0:
-                raise ValueError("Offer must contain exactly one active video section")
-            direction = video[0].direction or "sendrecv"
-            allowed = (
-                ("sendrecv", "sendonly") if camera.source == "webrtc" else ("recvonly", "sendrecv")
-            )
-            if direction not in allowed:
-                raise ValueError("Offer video direction does not match camera source")
-        except (AssertionError, IndexError, TypeError) as exc:
-            raise ValueError("Invalid SDP offer") from exc
+        sdp = validate_camera_offer(params, camera.source)
         async with camera.offer_lock:
             if session.state != "active" or camera.state in ("failed", "stopped"):
                 raise web.HTTPConflict(text="Camera is not available; create a new session")
@@ -1020,16 +1032,6 @@ async def usb_cameras(request):
     return web.json_response({"cameras": await asyncio.to_thread(discover_usb_cameras)})
 
 
-async def demo_videos(request):
-    manager = request.app[MULTI_CAMERA_KEY]
-    return web.json_response(
-        demo_catalog(
-            playback_max_width=manager.demo_max_width,
-            playback_max_height=manager.demo_max_height,
-        )
-    )
-
-
 async def segmentation_status(request):
     return web.json_response(await request.app[MULTI_CAMERA_KEY].segmentation.status())
 
@@ -1107,7 +1109,6 @@ def register_multi_camera(app, defaults_provider):
     manager = MultiCameraManager(defaults_provider, max_concurrent_inferences=concurrency)
     app[MULTI_CAMERA_KEY] = manager
     base = "/api/multi-camera/sessions"
-    app.router.add_get("/api/demo/videos", demo_videos)
     app.router.add_get("/api/usb-cameras", usb_cameras)
     app.router.add_get("/api/segmentation/status", segmentation_status)
     app.router.add_post(base, create_session)

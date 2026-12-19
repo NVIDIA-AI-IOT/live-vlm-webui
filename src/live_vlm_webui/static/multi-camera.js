@@ -6,7 +6,7 @@
   const apiRoot = "/api/multi-camera/sessions";
   const tiles = new Map();
   const savedCameras = new Map();
-  const lastWebcamSources = new Map();
+  let needsCameraAccess = false;
   const segmentationTargetFps = 25;
   const descriptionModes = {
     fast: {
@@ -22,14 +22,10 @@
       prompt: "In up to two concise sentences (40 words), describe visible people, their positions in the scene, their actions, and the objects they handle or interact with. Use only visible evidence; do not infer identity or intent. If an action is unclear, describe the visible pose or scene.",
     },
   };
-  const previousDemoPrompt = "Describe the visible shopping activity in one short, factual sentence. Mention only actions and objects visible in the image.";
   let cameraCount = 2;
   let devices = [];
   let usbDevices = [];
-  let usbCatalogLoaded = false;
   let usbCatalogPromise = null;
-  let loadingUsb = false;
-  const usbSelections = new Map();
   let usbRefreshTimer = null;
   let usbRefreshPromise = null;
   let usbRefreshPaused = false;
@@ -44,14 +40,7 @@
   let apiBaseEdited = false;
   let serverApiBase = null;
   let modelDiscoveryGeneration = 0;
-  let demoCatalog = [];
-  let demoCatalogPromise = null;
-  let demoMaxFps = 25;
-  let demoMaxWidth = 960;
-  let demoMaxHeight = 540;
-  let loadingDemo = false;
   let preparingDemo = false;
-  let storeDemoPreset = false;
   let segmentationProfile = null;
   let configurableSegmentationSettings = null;
   let recommendedConfidence = null;
@@ -74,23 +63,20 @@
   function setPhase(next) {
     phase = next;
     const busy = next !== "idle";
-    $("start").disabled = busy || enumerating || loadingDemo || loadingUsb || preparingDemo;
     $("stop").disabled = (!busy && !kioskCameraMode && !(preparingDemo && kioskAutomatic)) || (next === "stopping" && !kioskCameraMode);
     $("focus-stop").disabled = $("stop").disabled;
     if (busy) toggleApiPresets(false);
-    $("two-cameras").disabled = busy || loadingDemo || loadingUsb || preparingDemo;
-    $("four-cameras").disabled = busy || loadingDemo || loadingUsb || preparingDemo;
+    $("two-cameras").disabled = busy || preparingDemo || enumerating;
+    $("four-cameras").disabled = busy || preparingDemo || enumerating;
     document.body.classList.toggle("streams-active", busy);
     $("settings-note").hidden = !busy;
-    $("enable-cameras").disabled = busy || enumerating || loadingDemo || loadingUsb || preparingDemo;
-    $("usb-cameras").disabled = busy || enumerating || loadingDemo || loadingUsb || preparingDemo;
-    $("multi-stream-view").querySelectorAll(".inference-settings input, .inference-settings textarea, .inference-settings select, .inference-settings button, .camera-runtime-settings input, .camera-runtime-settings select, .source-controls input, .source-controls select, .camera-prompt textarea").forEach((element) => {
-      element.disabled = busy || loadingUsb || preparingDemo;
+    $("multi-stream-view").querySelectorAll(".inference-settings input, .inference-settings textarea, .inference-settings select, .inference-settings button, .camera-runtime-settings input, .camera-runtime-settings select, .rtsp-field input, .camera-prompt textarea").forEach((element) => {
+      element.disabled = busy || preparingDemo || enumerating;
     });
     const labels = { idle: "Not started", starting: "Connecting cameras", running: "Cameras connected", stopping: "Stopping cameras" };
     badge($("session-status"), labels[next], next === "running" ? "live" : busy ? "pending" : "");
     if (!busy) {
-      populateUsbDevices();
+      populateDevices();
       syncToggles();
     }
     syncSegmentationProfileControls();
@@ -109,22 +95,6 @@
     $("focus-stop").hidden = !presenting;
     toggle.textContent = presenting ? "Show settings" : "Focus view";
     toggle.setAttribute("aria-pressed", String(presenting));
-    const recorded = [...tiles.values()].filter((tile) => tile.source.value === "demo");
-    const attribution = $("presentation-attribution");
-    attribution.replaceChildren();
-    $("demo-note").hidden = recorded.length === 0;
-    const seen = new Set();
-    for (const tile of recorded) {
-      const clip = demoCatalog.find((entry) => entry.demo_id === tile.demo.value);
-      if (!clip) continue;
-      const key = `${clip.attribution}|${clip.source_url}|${clip.license_url}`;
-      if (seen.has(key)) continue;
-      if (seen.size) attribution.append(document.createTextNode(" · "));
-      seen.add(key);
-      attribution.append(document.createTextNode(`${clip.attribution || "Recorded store footage"} · `));
-      attribution.append(safeExternalLink("Source", clip.source_url), document.createTextNode(" · "), safeExternalLink(clip.license || "CC BY-SA 4.0", clip.license_url));
-    }
-    if (recorded.length) attribution.append(document.createTextNode(" · Looped excerpts; resized and annotated."));
   }
 
   function syncToggles() {
@@ -132,7 +102,7 @@
       const enabled = $(toggleId).checked;
       $(groupId).classList.toggle("disabled-group", !enabled);
       $(groupId).querySelectorAll("input, textarea, select, button").forEach((element) => {
-        element.disabled = phase !== "idle" || loadingUsb || preparingDemo || !enabled;
+        element.disabled = phase !== "idle" || preparingDemo || !enabled;
       });
       $(toggleId).nextElementSibling.textContent = enabled ? "On" : "Off";
     }
@@ -154,7 +124,7 @@
 
   function syncTemporalControls() {
     const temporal = temporalConfiguration();
-    const disabled = phase !== "idle" || loadingUsb || preparingDemo || !$("vlm-enabled").checked;
+    const disabled = phase !== "idle" || preparingDemo || !$("vlm-enabled").checked;
     $("video-understanding").disabled = disabled;
     $("process-every").disabled = disabled;
     $("temporal-window-field").hidden = $("video-understanding").value !== "temporal";
@@ -166,43 +136,52 @@
   }
 
   function syncSourceControls() {
-    const sources = [...tiles.values()].map((tile) => tile.source.value);
-    for (const [id, tile] of tiles) {
-      if (["webrtc", "usb"].includes(tile.source.value)) lastWebcamSources.set(id, tile.source.value);
-    }
-    const webcam = sources.length > 0 && sources.every((source) => ["webrtc", "usb"].includes(source));
+    const sources = [...tiles.values()].map((tile) => tile.source);
+    const webcam = !sources.includes("rtsp");
     const rtsp = sources.length > 0 && sources.every((source) => source === "rtsp");
-    const recorded = sources.length > 0 && sources.every((source) => source === "demo");
-    const disabled = phase !== "idle" || enumerating || loadingDemo || loadingUsb || preparingDemo;
+    const disabled = phase !== "idle" || enumerating || preparingDemo;
     for (const [id, selected] of [["source-webcam", webcam], ["source-rtsp", rtsp]]) {
       $(id).classList.toggle("active", selected);
       $(id).setAttribute("aria-selected", String(selected));
       $(id).tabIndex = selected || (!webcam && !rtsp && id === "source-webcam") ? 0 : -1;
       $(id).disabled = disabled;
     }
-    $("webcam-source-actions").hidden = rtsp;
-    $("camera-selection-hint").textContent = rtsp
-      ? "Enter a stream URL in each camera tile."
-      : "Select a source and device in each camera tile.";
-    const action = rtsp ? "Connect to Streams" : recorded ? "Play Videos" : "Open Cameras";
+    $("enable-cameras").hidden = rtsp || !needsCameraAccess;
+    $("enable-cameras").disabled = disabled;
+    let missing = false;
+    let disconnected = false;
+    for (const tile of tiles.values()) {
+      tile.picker.disabled = disabled;
+      const unavailable = tile.picker.selectedOptions[0]?.disabled === true;
+      tile.picker.setAttribute("aria-invalid", String(unavailable));
+      disconnected ||= unavailable;
+      missing ||= !tile.choice;
+    }
+    $("camera-selection-hint").textContent = disconnected
+      ? "A camera was disconnected. Reconnect it or choose another device."
+      : rtsp ? "Enter a stream URL in each camera tile."
+      : missing ? "Choose a camera or RTSP stream for each feed."
+      : webcam ? "Choose a different camera for each feed."
+      : "Enter the stream URL in each RTSP tile.";
+    $("start").disabled = disabled || disconnected || missing;
+    const action = rtsp ? "Connect to Streams" : "Open Cameras";
     $("start-label").replaceChildren(document.createTextNode(action));
     if ($("vlm-enabled").checked) {
       $("start-label").append(document.createTextNode(" and"), document.createElement("br"), document.createTextNode("Start VLM Analysis"));
     }
-    syncUsbGuidance();
   }
 
-  function selectSource(source, browserOnly = false) {
-    if (phase !== "idle" || loadingDemo || loadingUsb || preparingDemo) return;
-    syncSourceControls();
-    storeDemoPreset = false;
-    for (const [id, tile] of tiles) {
-      tile.source.value = source === "rtsp" ? "rtsp" : browserOnly ? "webrtc" : lastWebcamSources.get(id) || "webrtc";
-      tile.updateSource();
+  function selectSource(source) {
+    if (phase !== "idle" || enumerating || preparingDemo) return;
+    for (const tile of tiles.values()) {
+      if (source === "rtsp" && tile.source !== "rtsp") {
+        tile.webcam = tile.choice;
+        tile.choice = "rtsp";
+      } else if (source !== "rtsp" && tile.source === "rtsp") {
+        tile.choice = tile.webcam;
+      }
     }
-    populateUsbDevices();
-    rememberCameras();
-    syncSourceControls();
+    populateDevices();
   }
 
   function renderTemporalContext(tile, data = {}, completed = false) {
@@ -243,118 +222,107 @@
   function rememberCameras() {
     for (const [id, tile] of tiles) {
       savedCameras.set(id, {
-        source: tile.source.value,
-        device: tile.device.value,
-        usb: tile.usb.value || usbSelections.get(id) || "",
+        choice: tile.choice,
+        webcam: tile.webcam,
+        label: tile.label,
         rtsp: tile.rtsp.value,
-        demo: tile.demo.value,
         prompt: tile.prompt.value,
       });
     }
   }
 
-  function populateDevices() {
-    for (const [id, tile] of tiles) {
-      const previous = tile.device.value || savedCameras.get(id)?.device;
-      tile.device.replaceChildren();
-      const placeholder = new Option(devices.length ? "Select a camera" : "Allow browser cameras to select a device", "");
-      tile.device.add(placeholder);
-      devices.forEach((device, index) => tile.device.add(new Option(device.label || `Camera device ${index + 1}`, device.deviceId)));
-      if (previous && devices.some((device) => device.deviceId === previous)) {
-        tile.device.value = previous;
-      } else if (devices[tile.number - 1]?.deviceId) {
-        tile.device.value = devices[tile.number - 1].deviceId;
+  function createPicker(id, tile) {
+    const row = document.createElement("div");
+    const label = document.createElement("label");
+    const picker = document.createElement("select");
+    picker.id = id + "-picker";
+    picker.className = "camera-picker";
+    label.htmlFor = picker.id;
+    label.textContent = "Camera " + tile.number;
+    picker.setAttribute("aria-describedby", "camera-selection-hint");
+    picker.addEventListener("change", () => {
+      if (picker.disabled || picker.selectedOptions[0]?.disabled) {
+        picker.value = tile.choice || "";
+        return;
       }
-    }
+      if (tile.source !== "rtsp" && picker.value === "rtsp") tile.webcam = tile.choice;
+      tile.choice = picker.value;
+      populateDevices();
+    });
+    row.append(label, picker);
+    $("camera-pickers").append(row);
+    return picker;
   }
 
-  function syncUsbGuidance() {
-    const usbTiles = [...tiles.entries()].filter(([, tile]) => tile.source.value === "usb");
-    const available = new Set(usbDevices.map((device) => device.device_id));
-    const selected = new Set();
-    let missing = false;
-    for (const [id, tile] of tiles) {
-      let message = "";
-      if (phase === "idle" && tile.source.value === "usb") {
-        if (tile.usb.value && available.has(tile.usb.value) && !selected.has(tile.usb.value)) {
-          selected.add(tile.usb.value);
-        } else {
-          missing = true;
-          const remembered = usbSelections.get(id);
-          message = remembered && !available.has(remembered)
-            ? "Camera disconnected. Reconnect it or select another device."
-            : usbDevices.length < usbTiles.length
-              ? "Waiting for another USB camera. Connect it or change this source."
-              : "Select a different USB camera for this stream.";
+  // A browser device ID stays local. Only a Jetson device name (videoN) goes
+  // to the USB capture API. Labels are for display, never for identification.
+  function populateDevices() {
+    const choices = new Map();
+    devices.forEach((device, i) => {
+      choices.set("webrtc:" + device.deviceId, device.label || "Camera " + (i + 1));
+    });
+    for (const device of usbDevices) {
+      const name = device.label && device.label !== device.device_id
+        ? device.label + " (" + device.device_id + ")" : device.device_id;
+      choices.set("usb:" + device.device_id, "Jetson USB · " + name);
+    }
+
+    // Keep explicit choices, including a disconnected camera or a cleared
+    // slot. Only new, unassigned slots (null) take the next available device.
+    const used = new Set();
+    for (const tile of tiles.values()) {
+      if (!tile.choice || tile.choice === "rtsp") continue;
+      if (used.has(tile.choice)) tile.choice = null;
+      else used.add(tile.choice);
+    }
+    for (const tile of tiles.values()) {
+      if (tile.choice !== null) continue;
+      tile.choice = [...choices.keys()].find((key) => !used.has(key)) ?? null;
+      if (tile.choice) used.add(tile.choice);
+    }
+
+    for (const tile of tiles.values()) {
+      const { picker, choice } = tile;
+      const field = tile.rtsp.closest(".rtsp-field");
+      if (field.hidden !== (choice !== "rtsp")) field.hidden = choice !== "rtsp";
+      const options = [new Option("Select a camera", "")];
+      for (const [key, name] of choices) {
+        const option = new Option(name, key);
+        option.disabled = used.has(key) && key !== choice;
+        options.push(option);
+      }
+      if (choice && choice !== "rtsp") {
+        if (choices.has(choice)) tile.label = choices.get(choice);
+        else {
+          const offline = new Option((tile.label || "Camera") + " (disconnected)", choice);
+          offline.disabled = true;
+          options.push(offline);
         }
       }
-      tile.usbHint.textContent = message;
-      tile.usbHint.hidden = !message;
-      tile.usb.setAttribute("aria-invalid", String(Boolean(message)));
+      options.push(new Option("RTSP stream", "rtsp"));
+      picker.replaceChildren(...options);
+      picker.value = choice || "";
+      picker.title = picker.selectedOptions[0]?.text || "";
     }
-    const summary = $("usb-selection-status");
-    summary.hidden = !missing;
-    summary.textContent = !missing ? "" : usbDevices.length < usbTiles.length
-      ? `${usbDevices.length} of ${usbTiles.length} USB cameras detected. Connect more cameras or change a source.`
-      : "Select a different USB camera for each USB stream, or reconnect the missing camera.";
-    $("start").disabled = phase !== "idle" || enumerating || loadingDemo || loadingUsb || preparingDemo || missing;
+    syncSourceControls();
   }
 
-  function populateUsbDevices(changedId = null) {
-    if (phase !== "idle") return;
-    const available = new Set(usbDevices.map((device) => device.device_id));
-    const preferences = new Map([...tiles].map(([id, tile]) => [id,
-      usbSelections.has(id) ? usbSelections.get(id) : tile.usb.value || savedCameras.get(id)?.usb || null,
-    ]));
-    const active = [...tiles].filter(([, tile]) => tile.source.value === "usb")
-      .sort(([left], [right]) => Number(left === changedId) - Number(right === changedId));
-    const assigned = new Map();
-    const used = new Set();
-    // Reserve existing choices first, so a newly selected USB source cannot take
-    // a device from another tile. Missing preferences survive unplug/replug.
-    for (const [id] of active) {
-      const previous = preferences.get(id);
-      if (previous && available.has(previous)) {
-        if (!used.has(previous)) { assigned.set(id, previous); used.add(previous); }
-        else { preferences.set(id, null); usbSelections.delete(id); }
-      }
-    }
-    for (const [id] of active) {
-      if (assigned.has(id)) continue;
-      const choice = preferences.get(id) === null ? [...available].find((device) => !used.has(device)) : "";
-      assigned.set(id, choice || "");
-      if (choice) used.add(choice);
-    }
-    for (const [id, tile] of tiles) {
-      const previous = preferences.get(id);
-      if (previous) usbSelections.set(id, previous);
-      const choice = assigned.has(id) ? assigned.get(id)
-        : previous === null ? usbDevices[tile.number - 1]?.device_id || "" : available.has(previous) ? previous : "";
-      if (choice) usbSelections.set(id, choice);
-      tile.usb.replaceChildren(new Option(usbDevices.length ? "Select a USB camera" : "No USB cameras on the Jetson", ""));
-      for (const device of usbDevices) {
-        const option = new Option(device.label || device.device_id, device.device_id);
-        option.disabled = tile.source.value === "usb" && used.has(device.device_id) && choice !== device.device_id;
-        tile.usb.add(option);
-      }
-      tile.usb.value = choice;
-    }
-    syncUsbGuidance();
-  }
-
-  async function loadUsbCameras(force = false) {
+  async function loadUsbCameras() {
     if (usbCatalogPromise) return usbCatalogPromise;
-    if (usbCatalogLoaded && !force) return usbDevices;
     usbCatalogPromise = (async () => {
       const result = await request("/api/usb-cameras", {}, 15000);
       const seen = new Set();
-      usbDevices = (Array.isArray(result.cameras) ? result.cameras : []).filter((device) => {
+      if (!Array.isArray(result.cameras)) throw new Error("Jetson camera list unavailable.");
+      const catalog = result.cameras.filter((device) => {
         if (!device || typeof device.device_id !== "string" || !/^video\d+$/.test(device.device_id) || seen.has(device.device_id)) return false;
         seen.add(device.device_id);
         return true;
       });
-      usbCatalogLoaded = true;
-      if (phase === "idle") populateUsbDevices();
+      // A background poll must not close a dropdown the user has open.
+      if (JSON.stringify(catalog) !== JSON.stringify(usbDevices)) {
+        usbDevices = catalog;
+        if (phase === "idle") populateDevices();
+      }
       return usbDevices;
     })();
     try { return await usbCatalogPromise; }
@@ -375,7 +343,6 @@
       const ids = [...new Set([...(mode.selectedIds || []).filter((id) => available.has(id)), ...available])].slice(0, count);
       return { source: "usb", count, ids, key: `usb:${ids.join(",")}` };
     }
-    if (mode.source === "auto") return { source: "demo", count: mode.cameras || 4, key: `demo:${mode.cameras || 4}` };
     return { source: "waiting", count, key: `waiting:${count}` };
   }
 
@@ -412,22 +379,12 @@
       preparingDemo = true;
       setPhase(phase);
       renderCameras(plan.count);
-      if (plan.source === "demo") {
-        if (!await applyStoreDemo(current) || !current()) return;
-      } else {
-        storeDemoPreset = false;
-        populateUsbDevices();
-        for (const [id, tile] of tiles) {
-          tile.source.value = "usb";
-          if (plan.ids) {
-            tile.usb.value = plan.ids[tile.number - 1];
-            usbSelections.set(id, tile.usb.value);
-          }
-          tile.updateSource();
-        }
-        rememberCameras();
-        if (plan.ids) mode.selectedIds = plan.ids;
+      for (const tile of tiles.values()) {
+        tile.choice = plan.ids ? "usb:" + plan.ids[tile.number - 1] : "";
       }
+      populateDevices();
+      rememberCameras();
+      if (plan.ids) mode.selectedIds = plan.ids;
       mode.appliedKey = plan.key;
       if (plan.source === "waiting") {
         notice(`Waiting for ${plan.count} USB cameras on the Jetson…`);
@@ -457,7 +414,7 @@
     if (usbRefreshPaused || (!force && phase !== "idle" && !kioskCameraMode)) return;
     usbRefreshPromise = (async () => {
       try {
-        await loadUsbCameras(true);
+        await loadUsbCameras();
         if (!usbRefreshPaused) await reconcileKioskCameras();
       } catch { /* Background discovery must not replace an operator's message. */ }
     })();
@@ -474,30 +431,10 @@
     }, 3000);
   }
 
-  async function applyUsbCameras() {
-    if (phase !== "idle" || loadingUsb) return;
-    loadingUsb = true;
-    storeDemoPreset = false;
-    rememberCameras();
-    for (let number = 1; number <= 4; number += 1) {
-      const id = `camera-${number}`;
-      const saved = savedCameras.get(id) || {};
-      savedCameras.set(id, { ...saved, source: "usb" });
-      // This explicit bulk action can fill an intentionally cleared slot again.
-      if (usbSelections.get(id) === "") usbSelections.delete(id);
-    }
-    for (const tile of tiles.values()) { tile.source.value = "usb"; tile.updateSource(); }
-    setPhase(phase);
-    notice();
-    try {
-      // Selection guidance is updated in place whenever the catalog changes.
-      await loadUsbCameras(true);
-    } catch (error) { notice(error.message); }
-    finally { loadingUsb = false; setPhase(phase); }
-  }
-
   function renderCameras(count) {
     rememberCameras();
+    const allRtsp = tiles.size > 0 && [...tiles.values()].every((tile) => tile.source === "rtsp");
+    $("camera-pickers").replaceChildren();
     cameraCount = count;
     tiles.clear();
     $("camera-grid").replaceChildren();
@@ -510,8 +447,9 @@
       const select = (selector) => card.querySelector(selector);
       const tile = {
         number, card,
-        source: select(".source"), device: select(".device"), usb: select(".usb-device"), usbHint: select(".usb-device-hint"), rtsp: select(".rtsp-url"), demo: select(".demo"),
-        recordedLabel: select(".recorded-label"),
+        choice: null, webcam: null, label: "", rtsp: select(".rtsp-url"),
+        get source() { return this.choice?.split(":", 1)[0] || ""; },
+        get deviceId() { return this.choice?.slice(this.choice.indexOf(":") + 1) || ""; },
         prompt: select(".prompt"), promptDetails: select(".camera-prompt"), video: select("video"),
         placeholder: select(".video-placeholder"), state: select(".camera-state"),
         masks: select(".segmentation-metrics"), response: select(".camera-response"),
@@ -526,57 +464,32 @@
       };
       select(".camera-title").textContent = `Camera ${number}`;
       tile.video.setAttribute("aria-label", `Camera ${number} live stream`);
-      for (const [field, labelClass] of [["source", ".source-label"], ["device", ".device-label"], ["usb", ".usb-label"], ["rtsp", ".rtsp-label"], ["demo", ".demo-label"], ["prompt", ".prompt-label"]]) {
+      for (const [field, labelClass] of [["rtsp", ".rtsp-label"], ["prompt", ".prompt-label"]]) {
         tile[field].id = `${id}-${field}`;
         select(labelClass).htmlFor = tile[field].id;
       }
-      tile.usbHint.id = `${id}-usb-hint`;
-      tile.usb.setAttribute("aria-describedby", tile.usbHint.id);
       const saved = savedCameras.get(id);
       if (saved) {
-        tile.source.value = saved.source;
-        tile.rtsp.value = saved.rtsp || "";
-        tile.prompt.value = saved.prompt || "";
-      } else if (storeDemoPreset) {
-        tile.source.value = "demo";
+        tile.choice = saved.choice;
+        tile.webcam = saved.webcam;
+        tile.label = saved.label;
+        tile.rtsp.value = saved.rtsp;
+        tile.prompt.value = saved.prompt;
       }
-      const updateSource = () => {
-        select(".device-field").hidden = tile.source.value !== "webrtc";
-        select(".usb-field").hidden = tile.source.value !== "usb";
-        select(".rtsp-field").hidden = tile.source.value !== "rtsp";
-        select(".demo-field").hidden = tile.source.value !== "demo";
-        tile.recordedLabel.hidden = tile.source.value !== "demo";
-        tile.video.setAttribute("aria-label", `Camera ${number} ${tile.source.value === "demo" ? "recorded demo" : "live stream"}`);
-        updateDemoNote();
-      };
-      tile.updateSource = updateSource;
-      tile.demo.addEventListener("change", updateDemoNote);
-      tile.usb.addEventListener("change", () => {
-        const duplicate = tile.usb.value && [...tiles].some(([otherId, other]) => otherId !== id
-          && other.source.value === "usb" && other.usb.value === tile.usb.value);
-        if (duplicate) tile.usb.value = usbSelections.get(id) || "";
-        else usbSelections.set(id, tile.usb.value);
-        savedCameras.set(id, { ...savedCameras.get(id), usb: tile.usb.value });
-        populateUsbDevices(id);
-        setPhase(phase);
-      });
-      tile.source.addEventListener("change", () => {
-        updateSource();
-        populateUsbDevices(id);
-        setPhase(phase);
-        if (tile.source.value === "usb") loadUsbCameras().catch((error) => notice(error.message));
-      });
-      updateSource();
+      if (allRtsp && tile.choice !== "rtsp") {
+        tile.webcam = tile.choice;
+        tile.choice = "rtsp";
+      }
+      tile.picker = createPicker(id, tile);
       tile.video.addEventListener("playing", () => { tile.placeholder.hidden = true; tile.play.hidden = true; });
       for (const event of ["pause", "ended", "emptied", "waiting"]) tile.video.addEventListener(event, () => clearVideoRate(tile));
       tile.play.addEventListener("click", () => tile.video.play().catch(() => notice("Your browser could not play this camera stream.")));
+      tile.tools = window.LiveVlmTileTools.attach(tile);
+      window.attachRtspProbe(tile.rtsp);
       tiles.set(id, tile);
       $("camera-grid").append(card);
     }
     populateDevices();
-    populateUsbDevices();
-    populateDemoClips();
-    updateDemoNote();
     syncToggles();
     updateModelRole();
   }
@@ -584,7 +497,7 @@
   function applyDescriptionMode(updatePresetSettings = true) {
     const mode = descriptionModes[$("description-mode").value] || descriptionModes.fast;
     const current = $("shared-prompt").value.trim();
-    const isBuiltIn = !current || current === previousDemoPrompt || Object.values(descriptionModes).some((entry) => entry.prompt === current);
+    const isBuiltIn = !current || Object.values(descriptionModes).some((entry) => entry.prompt === current);
     if (isBuiltIn) $("shared-prompt").value = mode.prompt;
     if (updatePresetSettings) {
       $("max-tokens").value = String(mode.tokens);
@@ -605,113 +518,6 @@
     });
   }
 
-  function safeExternalLink(label, url) {
-    try {
-      const parsed = new URL(url);
-      if (!["http:", "https:"].includes(parsed.protocol)) return document.createTextNode(label);
-      const link = document.createElement("a");
-      link.textContent = label;
-      link.href = parsed.href;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      return link;
-    } catch { return document.createTextNode(label); }
-  }
-
-  function updateDemoNote() {
-    syncSourceControls();
-    const hasDemo = [...tiles.values()].some((tile) => tile.source.value === "demo");
-    $("demo-note").hidden = !hasDemo;
-    const selected = [...tiles.values()].filter((tile) => tile.source.value === "demo")
-      .map((tile) => demoCatalog.find((clip) => clip.demo_id === tile.demo.value)).filter(Boolean);
-    const sourceRates = [...new Set(selected.map((clip) => clip.source_fps).filter(Number.isFinite))];
-    const rateNote = sourceRates.length === 1 ? `source ${sourceRates[0]} FPS.` : "source frame rates are shown beside each clip.";
-    $("demo-playback-note").textContent = `Recorded, looping clips · ${rateNote} Playback up to ${demoMaxWidth}×${demoMaxHeight} at ${demoMaxFps} FPS. Independent, unsynchronized recordings.`;
-    updatePresentation();
-  }
-
-  function populateDemoClips() {
-    const available = demoCatalog.filter((clip) => clip.available);
-    const automatic = storeDemoPreset && demoCatalog.some((clip) => clip.preferred_for_realtime)
-      ? available.filter((clip) => clip.preferred_for_realtime && clip.source_fps === 25) : available;
-    for (const [id, tile] of tiles) {
-      const previous = tile.demo.value || savedCameras.get(id)?.demo;
-      tile.demo.replaceChildren(new Option(available.length ? "Select a recorded clip" : "No store clips available", ""));
-      for (const clip of demoCatalog) {
-        const option = new Option(`${clip.title || clip.demo_id}${Number.isFinite(clip.source_fps) ? ` · ${clip.source_fps} FPS` : ""}${clip.available ? "" : " (unavailable)"}`, clip.demo_id);
-        option.disabled = !clip.available;
-        tile.demo.add(option);
-      }
-      if (previous && demoCatalog.some((clip) => clip.demo_id === previous && clip.available)) tile.demo.value = previous;
-      else if (automatic[tile.number - 1]) tile.demo.value = automatic[tile.number - 1].demo_id;
-    }
-  }
-
-  async function loadDemoCatalog(force = false) {
-    if (demoCatalogPromise) return demoCatalogPromise;
-    if (!force && demoCatalog.length) return demoCatalog;
-    demoCatalogPromise = (async () => {
-      const result = await request("/api/demo/videos", {}, 15000);
-      demoCatalog = Array.isArray(result.videos) ? result.videos.filter((clip) => typeof clip.demo_id === "string") : [];
-      if (Number.isFinite(result.max_fps) && result.max_fps > 0) demoMaxFps = result.max_fps;
-      if (Number.isInteger(result.playback_max_width) && result.playback_max_width >= 320 && result.playback_max_width <= 1920
-          && Number.isInteger(result.playback_max_height) && result.playback_max_height >= 180 && result.playback_max_height <= 1080
-          && result.playback_max_width % 2 === 0 && result.playback_max_height % 2 === 0) {
-        demoMaxWidth = result.playback_max_width;
-        demoMaxHeight = result.playback_max_height;
-      }
-      populateDemoClips();
-      updateDemoNote();
-      return demoCatalog;
-    })();
-    try { return await demoCatalogPromise; }
-    finally { demoCatalogPromise = null; }
-  }
-
-  async function applyStoreDemo(isCurrent = () => true) {
-    if (phase !== "idle" || loadingDemo) return;
-    loadingDemo = true;
-    setPhase(phase);
-    notice();
-    try {
-      const installed = (await loadDemoCatalog(true)).filter((clip) => clip.available);
-      if (!isCurrent()) return false;
-      const preferred = installed.filter((clip) => clip.preferred_for_realtime && clip.source_fps === 25);
-      const available = demoCatalog.some((clip) => clip.preferred_for_realtime) ? preferred : installed;
-      if (available.length < cameraCount) {
-        throw new Error(`The ${cameraCount}-camera store demo needs ${cameraCount} different clips; ${available.length} are available. Add the missing demo clips on the server${available.length >= 2 ? ", or choose 2 cameras" : ""}, then try again.`);
-      }
-      storeDemoPreset = true;
-      rememberCameras();
-      $("segmentation-enabled").checked = true;
-      $("classes").value = "person, shopping cart, shopping basket, backpack";
-      $("process-every").value = "25";
-      if (!confidenceEditedByUser) setConfidence(confidenceRecommendation());
-      updateConfidenceHint();
-      applyDescriptionMode(false);
-      for (let number = 1; number <= 4; number += 1) {
-        const id = `camera-${number}`;
-        const saved = savedCameras.get(id) || {};
-        savedCameras.set(id, { source: "demo", device: saved.device || "", usb: saved.usb || "", rtsp: saved.rtsp || "", demo: available[number - 1]?.demo_id || "", prompt: saved.prompt || "" });
-      }
-      for (const [id, tile] of tiles) {
-        tile.source.value = "demo";
-        tile.demo.value = savedCameras.get(id).demo;
-        tile.prompt.value = savedCameras.get(id).prompt;
-        tile.updateSource();
-      }
-      syncToggles();
-      updateDemoNote();
-      notice();
-      return true;
-    } catch (error) {
-      notice(`Store demo unavailable. ${error.message}`);
-      return false;
-    } finally {
-      loadingDemo = false;
-      setPhase(phase);
-    }
-  }
 
   async function enumerateCameras(requestPermission = false, updateSelections = true) {
     if (!navigator.mediaDevices?.enumerateDevices) {
@@ -721,8 +527,11 @@
     try {
       if (requestPermission) probe = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
       const seen = new Set();
-      devices = (await navigator.mediaDevices.enumerateDevices()).filter((device) => {
-        if (device.kind !== "videoinput" || !device.deviceId) return false;
+      const inputs = (await navigator.mediaDevices.enumerateDevices()).filter((item) => item.kind === "videoinput");
+      // Some browsers return an empty list until the first permission grant.
+      needsCameraAccess = !inputs.length || inputs.some((device) => !device.deviceId || !device.label);
+      devices = inputs.filter((device) => {
+        if (!device.deviceId) return false;
         const identity = device.groupId || device.deviceId;
         if (seen.has(identity)) return false;
         seen.add(identity);
@@ -754,9 +563,7 @@
   }
 
   function confidenceRecommendation() {
-    // The generic store preset uses its own recommendation; fixed models report theirs.
-    if (storeDemoPreset && !segmentationProfile) return 0.1;
-    return recommendedConfidence ?? (storeDemoPreset ? 0.1 : 0.25);
+    return recommendedConfidence ?? 0.25;
   }
 
   function setConfidence(value) {
@@ -905,6 +712,9 @@
     const vlm = {};
     if (vlmEnabled) {
       vlm.backend = $("vlm-backend").value;
+      if ($("thinking-mode").value) vlm.reasoning_effort = $("thinking-mode").value;
+      vlm.debug_request = $("debug-request").checked;
+      vlm.debug_response = $("debug-response").checked;
       vlm.temperature = 0;
       vlm.image_max_edge = Number($("image-max-edge").value);
       if (!Number.isInteger(vlm.image_max_edge) || (vlm.image_max_edge !== 0 && (vlm.image_max_edge < 128 || vlm.image_max_edge > 2048))) {
@@ -923,24 +733,21 @@
     const selectedDevices = new Set();
     const selectedUsbDevices = new Set();
     for (const [id, tile] of tiles) {
-      const camera = { camera_id: id, source: tile.source.value };
+      if (!tile.choice) throw new Error(`Camera ${tile.number}: choose a camera or RTSP stream.`);
+      const camera = { camera_id: id, source: tile.source };
       if (camera.source === "rtsp") {
         camera.rtsp_url = tile.rtsp.value.trim();
         if (!/^rtsps?:\/\/[^/\s]+/i.test(camera.rtsp_url)) throw new Error(`Camera ${tile.number}: enter an RTSP stream URL.`);
       } else if (camera.source === "usb") {
-        const device = usbDevices.find((entry) => entry.device_id === tile.usb.value);
+        const device = usbDevices.find((entry) => entry.device_id === tile.deviceId);
         if (!device) throw new Error(`Camera ${tile.number}: select an available USB camera on the Jetson.`);
         if (selectedUsbDevices.has(device.device_id)) throw new Error(`Camera ${tile.number}: select a different Jetson USB device. Each stream needs its own camera.`);
         selectedUsbDevices.add(device.device_id);
         camera.usb_device_id = device.device_id;
-      } else if (camera.source === "demo") {
-        const clip = demoCatalog.find((entry) => entry.demo_id === tile.demo.value);
-        if (!clip?.available) throw new Error(`Camera ${tile.number}: choose an available recorded store clip.`);
-        camera.demo_id = clip.demo_id;
       } else {
-        if (!tile.device.value) throw new Error(`Camera ${tile.number}: select a browser camera, or choose an RTSP stream.`);
-        if (selectedDevices.has(tile.device.value)) throw new Error(`Camera ${tile.number}: select a different device. Each stream needs its own camera.`);
-        selectedDevices.add(tile.device.value);
+        if (!devices.some((device) => device.deviceId === tile.deviceId)) throw new Error(`Camera ${tile.number}: reconnect your camera or select another device.`);
+        if (selectedDevices.has(tile.deviceId)) throw new Error(`Camera ${tile.number}: select a different device. Each stream needs its own camera.`);
+        selectedDevices.add(tile.deviceId);
       }
       if (vlmEnabled && tile.prompt.value.trim()) camera.vlm = { prompt: tile.prompt.value.trim() };
       cameras.push(camera);
@@ -958,13 +765,11 @@
     const labels = { waiting: "Waiting for video", streaming: "Streaming", failed: "Camera error", stopped: "Stopped", connecting: "Connecting" };
     badge(tile.state, labels[camera.state] || camera.state || "Waiting", camera.state === "streaming" ? "live" : camera.state === "failed" ? "error" : "pending");
     if (camera.error) {
-      tile.response.textContent = camera.error;
-      tile.response.title = camera.error;
+      tile.tools.setResponse(camera.error, false);
       tile.response.classList.add("error-text");
       updateObservationFreshness(tile, {});
     } else if (camera.response && camera.response !== "Initializing...") {
-      tile.response.textContent = camera.response;
-      tile.response.title = camera.response;
+      tile.tools.setResponse(camera.response);
       const failed = String(camera.response).startsWith("Error:");
       tile.response.classList.toggle("error-text", failed);
       updateObservationFreshness(tile, failed ? {} : (camera.metrics || {}), true);
@@ -977,7 +782,7 @@
     }
     if (["failed", "stopped"].includes(camera.state)) clearRealtimeIndicators(tile);
     // Reconnect snapshots must recover failed USB capture just like live events.
-    if (camera.state === "failed" && tile.source.value === "usb" && kioskCameraMode) kioskCameraMode.appliedKey = null;
+    if (camera.state === "failed" && tile.source === "usb" && kioskCameraMode) kioskCameraMode.appliedKey = null;
   }
 
   function updateObservationFreshness(tile, metrics, snapshot = false) {
@@ -1090,6 +895,21 @@
     tile.observationBlock.hidden = tile.observations.length < 2;
   }
 
+  function updateJson(tile, event) {
+    const details = tile.card.querySelector(".tile-json");
+    let any = false;
+    for (const kind of ["request", "response"]) {
+      const section = details.querySelector("." + kind + "-json");
+      const enabled = $("debug-" + kind).checked && $("vlm-enabled").checked;
+      const payload = enabled && event ? event["debug_" + kind] : null;
+      section.hidden = payload == null;
+      section.querySelector("pre").textContent = payload == null ? "" : JSON.stringify(payload, null, 2);
+      if (payload != null) any = true;
+    }
+    details.hidden = !any;
+    if (!any) details.open = false;
+  }
+
   function handleEvent(run, event) {
     if (activeRun !== run || run.cancelled || event.session_id !== run.id) return;
     if (event.type === "session_status") {
@@ -1105,8 +925,8 @@
     } else if (event.type === "vlm_status") {
       tile.analyzingBadge.hidden = event.is_processing !== true;
     } else if (event.type === "vlm_response") {
-      tile.response.textContent = event.text || "No description returned.";
-      tile.response.title = tile.response.textContent;
+      tile.tools.setResponse(event.text || "No description returned.");
+      updateJson(tile, event);
       tile.response.classList.toggle("error-text", String(event.text).startsWith("Error:"));
       const metrics = event.metrics || {};
       renderVlmMetrics(tile, metrics);
@@ -1303,17 +1123,15 @@
       assertActive(run);
       if (!status.available) throw new Error(`Segmentation is unavailable: ${status.error || "the model is not ready"}. Disable segmentation to use live descriptions only, or make the model available on the server.`);
     }
-    if ([...tiles.values()].some((tile) => tile.source.value === "usb")) await loadUsbCameras(true);
-    assertActive(run);
-    const browserTiles = [...tiles.values()].filter((tile) => tile.source.value === "webrtc");
-    if (browserTiles.some((tile) => !tile.device.value)) await enumerateCameras(true);
+    if ([...tiles.values()].some((tile) => tile.source === "usb")) await loadUsbCameras();
     assertActive(run);
     const config = configuration();
     for (const [id, tile] of tiles) {
       clearRealtimeIndicators(tile);
       tile.videoFps.hidden = false;
       tile.response.classList.remove("error-text");
-      tile.response.textContent = config.vlm_enabled ? "Waiting for result…" : "VLM off";
+      tile.tools.setResponse(config.vlm_enabled ? "Waiting for result…" : "VLM off", false);
+      updateJson(tile, null);
       tile.vlmMetrics.textContent = "";
       tile.vlmMetricsDetail.textContent = "";
       tile.segmentationDetail.textContent = "";
@@ -1326,8 +1144,8 @@
       tile.observationBlock.hidden = true;
       tile.masks.classList.remove("error-text");
       tile.masks.textContent = config.segmentation.enabled ? "YOLO — FPS" : "Masks off";
-      if (tile.source.value === "webrtc") {
-        const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: tile.device.value }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false });
+      if (tile.source === "webrtc") {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: tile.deviceId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } }, audio: false });
         run.streams.set(id, stream);
         if (run.cancelled) stream.getTracks().forEach((track) => track.stop());
         assertActive(run);
@@ -1400,10 +1218,10 @@
     }
     const kiosk = query.get("kiosk") === "1";
     const source = query.get("demo");
-    const cameras = query.get("cameras") ?? (kiosk ? "auto" : source === "usb" ? "2" : "4");
+    const cameras = query.get("cameras") ?? (kiosk ? "auto" : "2");
     const automatic = query.get("autostart") ?? "0";
     const temporal = query.get("temporal") ?? "1";
-    if (!(kiosk ? ["auto", "store", "usb"] : ["store", "usb"]).includes(source)
+    if (!(kiosk ? ["auto", "usb"] : ["usb"]).includes(source)
         || !(kiosk ? ["auto", "2", "4"] : ["2", "4"]).includes(cameras)
         || !["0", "1"].includes(automatic) || !["0", "1"].includes(temporal)
         || ![null, "0", "1"].includes(query.get("kiosk"))) {
@@ -1423,7 +1241,7 @@
     const generation = ++kioskLaunchGeneration;
     const current = () => generation === kioskLaunchGeneration;
     kioskAutomatic = options.kiosk && options.automatic;
-    const watchCameras = kioskAutomatic && options.source !== "store";
+    const watchCameras = kioskAutomatic;
     if (watchCameras) kioskCameraMode = { source: options.source, cameras: options.cameras, ready: false };
     preparingDemo = true;
     setPhase(phase);
@@ -1443,35 +1261,26 @@
       if (!Array.isArray(models?.models) || !models.models.length) throw new Error("The VLM is unavailable. Check the demo launcher and try again.");
       if (watchCameras) kioskCameraMode.ready = true;
       else {
-        if (options.kiosk && options.source !== "store") {
+        if (options.kiosk) {
           try { await enumerateCameras(true); }
           catch (error) {
             if (options.source !== "auto" || error.name !== "NotFoundError") throw error;
             devices = [];
           }
           if (!current()) return;
-          if (options.source === "auto") options.source = devices.length >= 2 ? "usb" : "store";
-          if (options.source === "usb") {
-            options.cameras ??= devices.length >= 4 ? 4 : 2;
-            if (devices.length < options.cameras) throw new Error(`This kiosk needs ${options.cameras} different cameras; found ${devices.length}.`);
-          }
+          options.cameras ??= devices.length >= 4 ? 4 : 2;
+          if (devices.length < options.cameras) throw new Error("Too few cameras for the selected layout.");
         }
-        options.cameras ??= options.source === "usb" ? 2 : 4;
+        options.cameras ??= 2;
         renderCameras(options.cameras);
-        if (options.source === "store") {
-          if (!await applyStoreDemo(current) || !current()) return;
-          presentationPreferred = true;
-          automatic = options.automatic;
-          notice(automatic ? "" : "Store demo ready. Select Start.");
-        } else {
-          for (const tile of tiles.values()) {
-            tile.source.value = "webrtc";
-            tile.updateSource();
-          }
-          automatic = kioskAutomatic;
-          presentationPreferred = automatic;
-          notice(automatic ? "" : "USB demo ready. Select Start and allow camera access.");
+        for (const tile of tiles.values()) {
+          const device = devices[tile.number - 1];
+          tile.choice = device ? "webrtc:" + device.deviceId : null;
         }
+        populateDevices();
+        automatic = kioskAutomatic;
+        presentationPreferred = automatic;
+        notice(automatic ? "" : "USB demo ready. Select Start and allow camera access.");
       }
     } catch (error) {
       if (current()) notice(error.message);
@@ -1494,14 +1303,11 @@
   });
   // An operator changing idle camera inputs takes control from kiosk automation.
   for (const eventName of ["click", "change"]) $("multi-stream-view").addEventListener(eventName, (event) => {
-    if (phase === "idle" && event.target.closest("#two-cameras, #four-cameras, #source-webcam, #source-rtsp, #enable-cameras, #usb-cameras, .source-controls")) {
+    if (kioskCameraMode && phase === "idle" && event.target.closest("#two-cameras, #four-cameras, #source-webcam, #source-rtsp, #enable-cameras, .camera-picker, .rtsp-field")) {
       cancelKioskAutomation();
-      // Let the target handler record a new choice (including an explicit clear)
-      // before a phase update rebuilds the USB options from remembered choices.
-      if (event.type !== "change" || !event.target.matches(".source, .usb-device")) setPhase(phase);
+      if (event.type !== "change" || !event.target.matches(".camera-picker")) setPhase(phase);
     }
   }, true);
-  $("usb-cameras").addEventListener("click", applyUsbCameras);
   $("stop").addEventListener("click", stop);
   $("focus-stop").addEventListener("click", stop);
   $("source-webcam").addEventListener("click", () => selectSource("webcam"));
@@ -1559,9 +1365,30 @@
       $("api-presets").focus();
     }
   });
+  for (const id of ["debug-request", "debug-response", "vlm-enabled"]) {
+    $(id).addEventListener("change", () => {
+      for (const tile of tiles.values()) updateJson(tile, null);
+    });
+  }
+
+  // Leave room for the longer answer requested by navigation and thinking modes.
+  function ensureTokenBudget(minimum) {
+    const field = $("max-tokens");
+    if (minimum && Number(field.value) < minimum) field.value = String(minimum);
+  }
+
+  $("thinking-mode").addEventListener("change", () => {
+    const on = ["low", "medium", "high"].includes($("thinking-mode").value);
+    if (on) ensureTokenBudget(512);
+    $("thinking-hint").textContent = on
+      ? "Thinking uses part of the token budget. Effort levels depend on the model."
+      : "Applies to all cameras on Start. Effort levels depend on the model.";
+  });
+
   $("prompt-preset").addEventListener("change", () => {
     if (!$("prompt-preset").value) return;
     $("shared-prompt").value = $("prompt-preset").value;
+    ensureTokenBudget(Number($("prompt-preset").selectedOptions[0]?.dataset.minTokens));
     $("shared-prompt").classList.add("applied");
     window.setTimeout(() => $("shared-prompt").classList.remove("applied"), 1000);
   });
@@ -1580,8 +1407,7 @@
     setPhase(phase);
     try {
       await enumerateCameras(true);
-      selectSource("webcam", true);
-      if (devices.length < cameraCount) notice(`Found ${devices.length} browser camera${devices.length === 1 ? "" : "s"}. You can combine browser cameras and RTSP streams.`);
+      if (!devices.length) notice("No cameras were found on this computer.");
     } catch (error) { notice(error.message); }
     finally { enumerating = false; setPhase(phase); }
   });
@@ -1611,10 +1437,14 @@
   updateHeaderHeight();
   applyDescriptionMode();
   renderCameras(2);
-  enumerateCameras().catch(() => {});
+  enumerateCameras().catch((error) => {
+    needsCameraAccess = Boolean(navigator.mediaDevices?.getUserMedia);
+    syncSourceControls();
+    notice(needsCameraAccess ? "Could not list webcams. Allow camera access on this computer to try again." : error.message);
+  });
   loadUsbCameras().catch(() => {});
   scheduleUsbRefresh();
-  const readiness = Promise.all([checkSegmentation(), discoverModels(), loadDemoCatalog().catch(() => [])]);
+  const readiness = Promise.all([checkSegmentation(), discoverModels()]);
   try {
     const launch = demoLaunchOptions();
     if (launch) applyDemoLaunch(launch, readiness);

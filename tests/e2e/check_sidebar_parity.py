@@ -12,7 +12,7 @@ import mimetypes
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from check_demo_launch_ui import MOCK_BROWSER, STATIC
+from check_demo_launch_ui import MOCK_BROWSER, STATIC, wait_for_pickers
 from check_single_kiosk_ui import CONFIG as SINGLE_CONFIG
 from check_single_kiosk_ui import MOCK as SINGLE_MOCK
 from playwright.async_api import async_playwright
@@ -105,21 +105,6 @@ async def main():
                             }
                             for index in range(4)
                         ]
-                    }
-                )
-            if path == "/api/demo/videos":
-                return await request.fulfill(
-                    json={
-                        "max_fps": 25,
-                        "videos": [
-                            {
-                                "demo_id": f"clip-{index}",
-                                "available": True,
-                                "source_fps": 25,
-                                "preferred_for_realtime": True,
-                            }
-                            for index in range(4)
-                        ],
                     }
                 )
             if path.startswith("/api/multi-camera/sessions"):
@@ -235,6 +220,8 @@ async def main():
             "#video-understanding",
             "#temporal-window",
             "#process-every",
+            "#camera-1-picker",
+            "#camera-2-picker",
             "#source-webcam",
             "#source-rtsp",
         ):
@@ -260,6 +247,8 @@ async def main():
             "Accessibility",
             "OCR / Text Reading",
             "Yes/No Question",
+            "🤖 Robot Navigation (Simple)",
+            "🤖 Robot Navigation (ROS)",
         }
         assert {item["text"] for item in actual_prompts if item["value"]} == expected_core_prompts
         assert all(
@@ -336,26 +325,25 @@ async def main():
         await page.locator("#add-model").click()
         assert await page.locator("#model").input_value() == "manual/my-model"
 
-        await page.locator("#usb-cameras").click()
-        await page.wait_for_function(
-            "document.querySelector('#notice').textContent.includes('Jetson USB cameras ready')"
+        await wait_for_pickers(page, ["usb:video0", "usb:video2"])
+        pickers = page.locator(".sidebar select.camera-picker")
+        assert await pickers.count() == 2
+        assert await pickers.evaluate_all(
+            """fields => fields.every(field => field.labels.length && field.offsetWidth > 0 &&
+                field.selectedOptions[0].textContent.includes('Jetson USB camera'))"""
         )
-        assert await page.locator(".source").evaluate_all(
-            "items => items.map(item => item.value)"
-        ) == ["usb", "usb"]
+        assert not await page.locator("#usb-cameras, .camera-card .source").count()
+        # Use a nondefault ordering to test restoration after switching tabs.
+        await pickers.nth(1).select_option("usb:video4")
+        await pickers.nth(0).select_option("usb:video2")
+        await pickers.nth(1).select_option("usb:video0")
+        await wait_for_pickers(page, ["usb:video2", "usb:video0"])
         await page.locator("#source-rtsp").click()
-        assert await page.locator(".source").evaluate_all(
-            "items => items.map(item => item.value)"
-        ) == ["rtsp", "rtsp"]
+        await wait_for_pickers(page, ["rtsp", "rtsp"])
         for number in (1, 2):
             await page.locator(".rtsp-url").nth(number - 1).fill(f"rtsp://camera-{number}/stream")
         await page.locator("#source-webcam").click()
-        assert await page.locator(".source").evaluate_all(
-            "items => items.map(item => item.value)"
-        ) == ["usb", "usb"]
-        assert await page.locator(".usb-device").evaluate_all(
-            "items => items.map(item => item.value)"
-        ) == ["video0", "video2"]
+        await wait_for_pickers(page, ["usb:video2", "usb:video0"])
         await page.locator("#source-rtsp").click()
         assert await page.locator(".rtsp-url").evaluate_all(
             "items => items.map(item => item.value)"
@@ -379,6 +367,8 @@ async def main():
         assert created["vlm"]["prompt"] == activity
         assert created["vlm"]["model"] == "manual/my-model"
         assert all(camera["source"] == "usb" for camera in created["cameras"])
+        assert [camera["usb_device_id"] for camera in created["cameras"]] == ["video2", "video0"]
+        assert await pickers.evaluate_all("fields => fields.every(field => field.disabled)")
         assert await page.locator("#source-webcam").is_disabled()
         assert await page.locator("#source-rtsp").is_disabled()
         assert await page.locator("#video-understanding").is_disabled()
@@ -395,13 +385,11 @@ async def main():
             "sidebar Start sends edited inference settings and focus Stop remains reachable"
         )
 
+        assert await pickers.evaluate_all("fields => fields.every(field => !field.disabled)")
         await page.locator("#four-cameras").click()
         assert await page.locator("#camera-grid").get_attribute("data-count") == "4"
         assert await page.locator(".camera-card").count() == 4
-        await page.locator("#usb-cameras").click()
-        await page.wait_for_function(
-            "document.querySelector('#notice').textContent.includes('Jetson USB cameras ready')"
-        )
+        await wait_for_pickers(page, ["usb:video2", "usb:video0", "usb:video4", "usb:video6"])
         await page.locator("#start").click()
         await connected()
         assert len(state["created"][-1]["cameras"]) == 4

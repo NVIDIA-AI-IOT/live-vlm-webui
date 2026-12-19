@@ -18,7 +18,8 @@ def launch_environment(tmp_path):
     binary_dir.mkdir()
     log = tmp_path / "commands.jsonl"
     executable = binary_dir / "fake_command.py"
-    executable.write_text("""#!/usr/bin/env python3
+    executable.write_text(
+        """#!/usr/bin/env python3
 import json
 import os
 from pathlib import Path
@@ -45,7 +46,8 @@ if name == 'openssl':
         Path(sys.argv[sys.argv.index(flag) + 1]).write_text('test fixture, not a certificate')
     raise SystemExit(0)
 raise SystemExit('Unexpected external command: ' + name)
-""")
+"""
+    )
     executable.chmod(0o755)
     for name in ("docker", "sudo", "curl", "wget", "openssl", "uname"):
         (binary_dir / name).symlink_to(executable)

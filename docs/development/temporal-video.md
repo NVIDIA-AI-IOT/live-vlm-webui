@@ -10,9 +10,7 @@ short, chronological sequence from the same camera.
 Select a **2, 4, or 8 second** window before starting; the default window is
 4 seconds. Sampling is fixed at **2 frames per second**, giving a bounded buffer
 of 4, 8, or 16 frames. The first request waits until that buffer is full.
-Settings are disabled during startup and streaming; stop and restart to change
-the mode or window. Selecting the recorded Store demo preserves these settings
-and custom prompts.
+Stop the streams before changing the mode or window, then start them again.
 
 Each camera displays collection progress before its first temporal result.
 Completed results show their actual context, for example **Recent video ·
@@ -23,7 +21,7 @@ the next request runs; it does not imply that the displayed description is new.
 
 The buffer contains original visual observations, not previous generated
 answers. Cameras have independent buffers, requests, prompts, and results.
-The context clears when a source reconnects, a recording loops, or the prompt
+The context clears when a source reconnects or the prompt
 or model changes. It then collects a full new window before another temporal
 request; observations from opposite sides of that boundary are not combined.
 The displayed previous response and its context label remain historical until

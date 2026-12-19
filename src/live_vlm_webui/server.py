@@ -43,8 +43,11 @@ from .multi_camera import (
     VLM_FIELDS,
     MultiCameraVLMService,
     register_multi_camera,
+    validate_camera_offer,
     validate_id,
+    validate_usb_device_id,
 )
+from .rtsp_probe import test_rtsp_connection
 from .rtsp_track import RTSPVideoTrack
 from .temporal_buffer import TemporalConfig
 from .video_processor import VideoProcessorTrack
@@ -179,14 +182,21 @@ async def index(request):
     return web.Response(content_type="text/html", text=content)
 
 
+MULTI_CAMERA_ASSETS = {
+    "/multi-camera": "multi-camera.html",
+    "/multi-camera.js": "multi-camera.js",
+    "/multi-camera.css": "multi-camera.css",
+    "/tile-tools.js": "tile-tools.js",
+    "/tile-tools.css": "tile-tools.css",
+    "/tile-markdown.min.js": "tile-markdown.min.js",
+    "/rtsp-probe.js": "rtsp-probe.js",
+}
+
+
 async def multi_camera_asset(request):
-    """Serve the multi-camera page and its local assets."""
-    names = {
-        "/multi-camera": "multi-camera.html",
-        "/multi-camera.js": "multi-camera.js",
-        "/multi-camera.css": "multi-camera.css",
-    }
-    return web.FileResponse(os.path.join(os.path.dirname(__file__), "static", names[request.path]))
+    """Serve only the registered grid assets, including for older browser tabs."""
+    path = os.path.join(os.path.dirname(__file__), "static", MULTI_CAMERA_ASSETS[request.path])
+    return web.FileResponse(path, headers={"Cache-Control": "no-cache"})
 
 
 async def shared_webui_asset(request):
@@ -623,9 +633,18 @@ async def gpu_monitor_loop():
 
 
 async def offer(request):
-    """Handle WebRTC offer from client (supports both webcam and RTSP)"""
+    """Connect one browser webcam, server USB webcam or RTSP stream."""
     params = await request.json()
     try:
+        if not isinstance(params, dict):
+            raise ValueError("Request must be a JSON object")
+        rtsp_url = params.get("rtsp_url")
+        usb_device_id = params.get("usb_device_id")
+        if "usb_device_id" in params:
+            validate_usb_device_id(usb_device_id)
+            if rtsp_url is not None:
+                raise ValueError("Choose either a USB camera or an RTSP stream")
+            validate_camera_offer(params, "usb")
         temporal = TemporalConfig.from_dict(
             params.get("temporal", request.app[TEMPORAL_DEFAULT_KEY]["config"])
         )
@@ -635,35 +654,43 @@ async def offer(request):
     except (TypeError, ValueError) as exc:
         return web.json_response({"error": str(exc)}, status=400)
     offer_sdp = RTCSessionDescription(sdp=params["sdp"], type=params["type"])
-    rtsp_url = params.get("rtsp_url")  # Optional RTSP URL for IP camera mode
 
-    # Create RTCPeerConnection with STUN servers for Docker/NAT compatibility
+    # A browser on localhost can use the grid's direct ICE configuration.
+    # Preserve STUN for remote browser clients and existing RTSP requests.
+    direct_ice = bool(usb_device_id) or (not rtsp_url and params.get("local_ice") is True)
     config = RTCConfiguration(
-        iceServers=[
-            RTCIceServer(urls=["stun:stun.l.google.com:19302"]),
-            RTCIceServer(urls=["stun:stun1.l.google.com:19302"]),
-        ]
+        iceServers=(
+            []
+            if direct_ice
+            else [
+                RTCIceServer(urls=["stun:stun.l.google.com:19302"]),
+                RTCIceServer(urls=["stun:stun1.l.google.com:19302"]),
+            ]
+        )
     )
     pc = RTCPeerConnection(configuration=config)
     pcs.add(pc)
 
-    # A peer owns its processors and optional RTSP source until one complete
+    # A peer owns its processors and optional server source until one complete
     # teardown, even if negotiation or its caller is cancelled repeatedly.
-    rtsp_cleanup_track = None
+    source_track = None
+    usb_connect_timer = None
     peer_processors = []
     peer_close_task = None
 
     async def close_peer():
         nonlocal peer_close_task
         if peer_close_task is None:
+            if usb_connect_timer is not None:
+                usb_connect_timer.cancel()
 
             async def release():
                 actions = [
                     lambda processor=processor: _close_single_processor(request.app, processor)
                     for processor in peer_processors
                 ]
-                if rtsp_cleanup_track is not None:
-                    actions.append(getattr(rtsp_cleanup_track, "aclose", rtsp_cleanup_track.stop))
+                if source_track is not None:
+                    actions.append(getattr(source_track, "aclose", source_track.stop))
                 actions.append(pc.close)
                 try:
                     for action in actions:
@@ -674,6 +701,8 @@ async def offer(request):
                         except Exception:  # Release remaining resources after a close failure.
                             logger.exception("Single-camera peer cleanup failed")
                 finally:
+                    if usb_device_id and source_track is not None:
+                        request.app[MULTI_CAMERA_KEY].release_single_usb(usb_device_id)
                     pcs.discard(pc)
 
             peer_close_task = asyncio.create_task(release())
@@ -691,6 +720,8 @@ async def offer(request):
     @pc.on("connectionstatechange")
     async def on_connectionstatechange():
         logger.info(f"Connection state: {pc.connectionState}")
+        if pc.connectionState == "connected" and usb_connect_timer is not None:
+            usb_connect_timer.cancel()
         if pc.connectionState in ["failed", "closed"] and peer_close_task is None:
             # Closing the peer also emits this event. Its existing cleanup owner
             # must never await itself through that callback.
@@ -707,26 +738,52 @@ async def offer(request):
         logger.info(f"ICE gathering state: {pc.iceGatheringState}")
 
     try:
-        # If RTSP URL provided, create a track instead of waiting for the browser.
-        if rtsp_url:
-            logger.info(f"Creating RTSP track for: {rtsp_url}")
-            try:
-                rtsp_track = RTSPVideoTrack(rtsp_url)
-                rtsp_cleanup_track = rtsp_track
+        if usb_device_id or rtsp_url:
+            if usb_device_id:
+                try:
+                    source_track = await request.app[MULTI_CAMERA_KEY].open_single_usb(
+                        usb_device_id, close_peer
+                    )
+                except web.HTTPException as exc:
+                    await close_peer()
+                    return web.json_response({"error": exc.text}, status=exc.status)
+                except ValueError as exc:
+                    await close_peer()
+                    return web.json_response({"error": str(exc)}, status=400)
+                except Exception:
+                    await close_peer()
+                    return web.json_response(
+                        {
+                            "error": "Could not open USB camera. Check its connection and close other apps using it."
+                        },
+                        status=502,
+                    )
+            else:
+                try:
+                    source_track = RTSPVideoTrack(rtsp_url)
+                    await asyncio.sleep(0.5)
+                except Exception as exc:
+                    logger.error("Failed to create RTSP track: %s", exc)
+                    await close_peer()
+                    return web.json_response(
+                        {"error": f"Failed to connect to RTSP stream: {exc}"}, status=500
+                    )
 
-                # Include this setup wait in cancellation-owned teardown.
-                await asyncio.sleep(0.5)
-                # This peer is the sole reader. Consuming the owned source
-                # directly keeps reconnect generations paired with their frames.
-                processor_track = _single_processor(request, rtsp_track, temporal, stream_id)
-                peer_processors.append(processor_track)
-                pc.addTrack(processor_track)
-                logger.info("Added RTSP processor track to peer connection")
-            except Exception as exc:
-                logger.error("Failed to create RTSP track: %s", exc)
-                await close_peer()
-                return web.json_response(
-                    {"error": f"Failed to connect to RTSP stream: {exc}"}, status=500
+            # This peer is the sole reader. Consuming the owned source directly
+            # keeps reconnect generations paired with their frames.
+            processor_track = _single_processor(request, source_track, temporal, stream_id)
+            peer_processors.append(processor_track)
+            pc.addTrack(processor_track)
+            if usb_device_id:
+                # Unplugging a camera can end the sender while ICE stays connected.
+                @processor_track.on("ended")
+                async def on_usb_ended():
+                    if peer_close_task is None:
+                        await close_peer()
+
+                # An abandoned offer might never receive a transport state change.
+                usb_connect_timer = asyncio.get_running_loop().call_later(
+                    30, lambda: asyncio.create_task(close_peer())
                 )
         else:
 
@@ -1029,7 +1086,8 @@ async def create_app(test_mode=False):
     app.router.add_get("/", index)
     for path in ("/webui.css", "/webui.js"):
         app.router.add_get(path, shared_webui_asset)
-    for path in ("/multi-camera", "/multi-camera.js", "/multi-camera.css"):
+    app.router.add_post("/api/multi-camera/rtsp/test", test_rtsp_connection)
+    for path in MULTI_CAMERA_ASSETS:
         app.router.add_get(path, multi_camera_asset)
     app.router.add_get("/models", models)
     app.router.add_get("/detect-services", detect_services)

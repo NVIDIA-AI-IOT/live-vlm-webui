@@ -19,6 +19,11 @@ from aiortc.mediastreams import MediaStreamError
 
 from live_vlm_webui import usb_camera as usb
 
+try:
+    from asyncio import timeout as async_timeout
+except ImportError:  # Python 3.10 in the Jetson WebUI image
+    from async_timeout import timeout as async_timeout
+
 
 def mode(pixel_format="MJPG", width=640, height=480, fps=30):
     return usb._CaptureMode(usb._fourcc(pixel_format), width, height, Fraction(1, fps))
@@ -363,7 +368,7 @@ class FakeCapture:
 
 
 async def wait_until(predicate):
-    async with asyncio.timeout(3):
+    async with async_timeout(3):
         while not predicate():
             await asyncio.sleep(0.001)
 

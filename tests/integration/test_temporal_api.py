@@ -19,17 +19,22 @@ from live_vlm_webui import multi_camera, server, video_processor
 from live_vlm_webui.temporal_buffer import TemporalConfig
 from live_vlm_webui.vlm_service import VLMService
 
+try:
+    from asyncio import timeout as async_timeout
+except ImportError:  # Python 3.10 in the Jetson image
+    from async_timeout import timeout as async_timeout
+
 BASE = "/api/multi-camera/sessions"
 
 
 async def wait_until(predicate, timeout=3):
-    async with asyncio.timeout(timeout):
+    async with async_timeout(timeout):
         while not predicate():
             await asyncio.sleep(0.001)
 
 
 async def event_of_type(ws, kind):
-    async with asyncio.timeout(3):
+    async with async_timeout(3):
         while True:
             event = await ws.receive_json()
             if event["type"] == kind:

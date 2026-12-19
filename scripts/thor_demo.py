@@ -65,13 +65,15 @@ DEFAULTS = {
     "ui_port": 8090,
     "cosmos_port": 8012,
     "segmentation_image": "live-vlm-webui:segmentation-thor",
-    "demo_max_size": "640x360",
 }
 
 
 def read_config(path: Path) -> dict:
     path = path.resolve()
     data = json.loads(path.read_text())
+    if isinstance(data, dict):
+        # Older configs can still contain this unused playback setting.
+        data.pop("demo_max_size", None)
     if not isinstance(data, dict) or set(data) - set(DEFAULTS):
         raise ValueError("Config must use the keys in config/thor-demo.example.json")
     config = DEFAULTS | data
@@ -82,7 +84,7 @@ def read_config(path: Path) -> dict:
             raise ValueError(f"{name} must be an integer between 1 and 65535")
     if config["ui_port"] == config["cosmos_port"]:
         raise ValueError("UI and Cosmos must use different ports")
-    for name in ("ui_host", "segmentation_image", "demo_max_size", "vlm_api_base", "vlm_model"):
+    for name in ("ui_host", "segmentation_image", "vlm_api_base", "vlm_model"):
         if not isinstance(config[name], str) or not config[name].strip() or "\n" in config[name]:
             raise ValueError(f"{name} must be a nonempty single-line string")
     url = urlsplit(config["vlm_api_base"])
@@ -92,8 +94,6 @@ def read_config(path: Path) -> dict:
         raise ValueError("vlm_api_base has an invalid port")
     if config["vlm_backend"] not in ("openai", "edgellm"):
         raise ValueError("vlm_backend must be openai or edgellm")
-    if config["demo_max_size"] not in ("640x360", "960x540"):
-        raise ValueError("demo_max_size must be 640x360 or 960x540")
     if (config["trt_runtime_prefix"] is None) != (config["cuda_dir"] is None):
         raise ValueError("Set trt_runtime_prefix and cuda_dir together, or leave both null")
     for name in PATH_FIELDS:
@@ -121,7 +121,6 @@ def environment(config: dict, *, native=False) -> dict:
         "LIVE_VLM_MODEL_DIR": config["segmentation_model_dir"],
         "LIVE_VLM_SEGMENTATION_ENGINE": config["segmentation_engine"] or "",
         "LIVE_VLM_SEGMENTATION_IMAGE": config["segmentation_image"],
-        "LIVE_VLM_DEMO_MAX_SIZE": config["demo_max_size"],
         "LIVE_VLM_TRT_RUNTIME_PREFIX": "",
         "LIVE_VLM_TRT_CUDA_ROOT": "",
         "LIVE_VLM_TRT_IN_IMAGE": "0",
@@ -188,8 +187,6 @@ def launch_commands(
         ]
     if action == "cosmos":
         return [cosmos]
-    if action == "demo-videos":
-        return [["python3", str(repo / "scripts/download_retail_25fps.py")]]
     if action == "webui":
         return [
             segmentation
@@ -709,13 +706,9 @@ class KioskAssets:
                 self.step("verify-local-cosmos-checkpoint", self.cosmos_command("model-check"))
             self.step("check-cosmos-runtime", self.cosmos_command("check"))
         self.select_engine()
-        # Install both input options so switching from USB to Store demo needs no setup.
-        self.step(
-            "prepare-store-videos", [sys.executable, REPO / "scripts/download_retail_25fps.py"]
-        )
         self.step("check-webui", launch_commands("check", self.config)[0])
         print(
-            "Kiosk assets ready: models, runtime, segmentation engine and store videos. No services were started.",
+            "Kiosk models, runtime and segmentation engine are ready. No services were started.",
             flush=True,
         )
 
@@ -737,10 +730,7 @@ def kiosk_prepare(args):
                 + args.cosmos_source
                 + " model source, validated resumable conversion and runtime checks"
             )
-        steps += [
-            "Build/reuse the local segmentation engine and select it in config",
-            "Install/verify all recorded store clips",
-        ]
+        steps.append("Build/reuse the local segmentation engine and select it in config")
         print(
             json.dumps(
                 {
@@ -788,7 +778,6 @@ def main():
         "export-engine",
         "cosmos-prepare",
         "cosmos",
-        "demo-videos",
     ):
         command = sub.add_parser(action)
         command.add_argument(

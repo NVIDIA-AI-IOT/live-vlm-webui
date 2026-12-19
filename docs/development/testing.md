@@ -31,13 +31,12 @@ The Live VLM WebUI project has a comprehensive testing strategy that includes:
 | `test_gpu_monitor_real.py` | Unit | <1s | None | ✅ **CI + Local** |
 | `test_server.py` | Integration | <1s | Test server | ✅ **CI + Local** |
 | `test_gpu_monitor_performance.py` | Performance | ~5s | GPU (NVIDIA) | 🏠 **Local only** |
-| `test_real_workflow.py` | E2E | ~45-60s | GPU, Ollama, 1GB+ video | 🏠 **Local/Pre-release** |
+| `test_real_workflow.py` | E2E | ~45-60s | GPU, Ollama, Chrome | 🏠 **Local/Pre-release** |
 
 ### Why E2E Tests are Currently Local-Only
 
 The `test_real_workflow.py` E2E test is comprehensive but currently too resource-intensive for CI:
 - ⏱️ Takes 45-60 seconds (CI should be <5 min total for all tests)
-- 🎬 Downloads 151 MB video + converts to 949 MB .y4m format
 - 🤖 Requires Ollama with specific models (2-8 GB each) running locally
 - 🎥 Records video of the entire workflow (storage costs)
 - 🖥️ GPU-specific (GitHub Actions runners don't have NVIDIA GPUs)

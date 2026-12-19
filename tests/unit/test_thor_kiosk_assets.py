@@ -145,7 +145,6 @@ def test_fresh_setup_checks_access_before_builds_and_native_runtime_before_engin
         "prepare-cosmos-model",
         "check-cosmos-runtime",
         "build-retail-segmentation-engine",
-        "prepare-store-videos",
         "check-webui",
     ]
     commands = {name: command for name, command, _ in calls}
@@ -221,18 +220,29 @@ def test_external_vlm_skips_all_cosmos_download_runtime_and_validation(tmp_path,
         "webui",
         "native",
         "build-retail-segmentation-engine",
-        "prepare-store-videos",
         "check-webui",
     ]
     assert not any("setup_cosmos" in word for _, command, _ in calls for word in command)
 
 
-def test_usb_setup_also_prepares_recorded_videos_for_ui_switching(tmp_path, monkeypatch):
+def test_usb_setup_does_not_download_sample_media(tmp_path, monkeypatch):
     installer = installer_at(tmp_path, monkeypatch, source="usb", cameras=2)
     complete_checkpoint(installer)
     events, _ = mock_install_operations(installer, monkeypatch, runtime_ready=True)
     installer.install()
-    assert "prepare-store-videos" in events
+    assert "prepare-store-videos" not in events
+    assert events[-1] == "check-webui"
+    with pytest.raises(ValueError, match="Unknown action"):
+        setup.launch_commands("demo-videos", installer.config)
+
+
+def test_legacy_playback_config_is_accepted_without_forwarding_it(tmp_path):
+    config_path = tmp_path / "thor-demo.json"
+    config_path.write_text(json.dumps({"demo_max_size": "640x360", "ui_port": 9090}))
+    config = setup.read_config(config_path)
+    assert config["ui_port"] == 9090
+    assert "demo_max_size" not in config
+    assert "LIVE_VLM_DEMO_MAX_SIZE" not in setup.environment(config)
 
 
 def test_low_disk_space_fails_before_authentication_or_builds(tmp_path, monkeypatch):

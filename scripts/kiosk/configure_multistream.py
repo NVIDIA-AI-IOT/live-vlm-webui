@@ -113,8 +113,8 @@ def local_backend(settings):
 
 
 def configure(path, repo, config, settings, source, cameras):
-    if source not in ("auto", "usb", "store") or cameras not in ("auto", "2", "4"):
-        raise ValueError("Choose auto, usb or store with auto, 2 or 4 cameras")
+    if source not in ("auto", "usb") or cameras not in ("auto", "2", "4"):
+        raise ValueError("Choose auto or usb with auto, 2 or 4 cameras")
     if path.is_symlink():
         raise ValueError(f"Refusing to replace linked kiosk configuration: {path}")
     content = path.read_text() if path.exists() else ""
@@ -457,7 +457,7 @@ def main():
     sub = parser.add_subparsers(dest="action", required=True)
     configure_parser = sub.add_parser("configure")
     configure_parser.add_argument("--env", type=Path, required=True)
-    configure_parser.add_argument("--source", choices=("auto", "usb", "store"), default="auto")
+    configure_parser.add_argument("--source", choices=("auto", "usb"), default="auto")
     configure_parser.add_argument("--cameras", choices=("auto", "2", "4"), default="auto")
     check_parser = sub.add_parser("check-start")
     check_parser.add_argument("--env", type=Path)

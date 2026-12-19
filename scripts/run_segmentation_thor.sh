@@ -87,7 +87,6 @@ Environment (paths may be absolute or relative to the invoking directory):
   LIVE_VLM_TRT_RUNTIME_PREFIX        Extracted TensorRT Debian package prefix.
   LIVE_VLM_TRT_CUDA_ROOT             Matching CUDA directory (set with TRT prefix).
   LIVE_VLM_TRT_IN_IMAGE=1            Use TRT/CUDA already installed in custom image.
-  LIVE_VLM_DEMO_MAX_SIZE             Optional whole-frame recorded replay bound.
 
 Retail export/run uses .models/thor-runtime prepared by:
   python3 scripts/prepare_segmentation_runtime.py
@@ -193,9 +192,6 @@ if [[ -n "${engine_path}" && "${mode}" != export ]]; then
     fi
     runtime_args+=(--volume "${engine_path}:/app/.models/retail-480.engine:ro"
                   --env LIVE_VLM_SEGMENTATION_MODEL=/app/.models/retail-480.engine)
-fi
-if [[ -n "${LIVE_VLM_DEMO_MAX_SIZE:-}" ]]; then
-    runtime_args+=(--env "LIVE_VLM_DEMO_MAX_SIZE=${LIVE_VLM_DEMO_MAX_SIZE}")
 fi
 if [[ -n "${LIVE_VLM_SEGMENTATION_BASE_IMAGE:-}" ]]; then
     build_args+=(--build-arg "SEGMENTATION_BASE_IMAGE=${LIVE_VLM_SEGMENTATION_BASE_IMAGE}")

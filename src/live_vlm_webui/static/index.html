@@ -356,11 +356,12 @@ limitations under the License.
                     <!-- Webcam Controls -->
                     <div id="webcamControls">
                         <div class="form-group">
-                            <label>Camera Selection</label>
-                            <select id="cameraSelect">
+                            <label for="cameraSelect">Camera Selection</label>
+                            <select id="cameraSelect" aria-describedby="cameraHint">
                                 <option value="">Detecting cameras...</option>
                             </select>
-                            <div class="input-hint" style="margin-bottom: 11px;">Select camera device to use for VLM analysis</div>
+                            <button type="button" id="enableBrowserCameras" class="btn btn-secondary" hidden>Allow camera access on this computer</button>
+                            <div id="cameraHint" class="input-hint" role="status" style="margin-bottom: 11px;"></div>
                         </div>
                     </div>
 
@@ -636,8 +637,15 @@ After commands, explain: obstacles detected, clearance margins, goal inference, 
         let autoStartPending = autoStart;
         let temporalEditedByUser = false;
         let temporalHasResult = false;
-        let selectedCameraId = null;
-        let rtspSessionId = 'default';  // For RTSP mode
+        const cameraSelect = document.getElementById('cameraSelect');
+        const enableBrowserCameras = document.getElementById('enableBrowserCameras');
+        const cameraHint = document.getElementById('cameraHint');
+        let browserCameras = [];
+        let usbCameras = [];
+        let cameraChosen = false;
+        let browserError = '';
+        let usbError = '';
+        let cameraError = '';
         const streamId = globalThis.crypto?.randomUUID?.() || `stream-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
         // Enable markdown by default (user can disable if they prefer raw text)
         let markdownEnabled = localStorage.getItem('markdownEnabled') !== 'false';
@@ -702,79 +710,183 @@ After commands, explain: obstacles detected, clearance margins, goal inference, 
         }
         syncTemporalControls();
 
-        // Enumerate and list available cameras
-        async function enumerateCameras() {
+        function syncCameraControls() {
+            const busy = isAnalysisStarting || isAnalysisRunning;
+            const rtsp = document.querySelector('.input-source-tab.active').dataset.source === 'rtsp';
+            const selected = cameraSelect.selectedOptions[0];
+            // A browser track can be swapped live. Switching to server capture needs a new peer.
+            cameraSelect.disabled = isAnalysisStarting || (isAnalysisRunning && !localStream);
+            for (const option of cameraSelect.options) {
+                option.disabled = option.hasAttribute('data-offline') || (Boolean(localStream) && option.value.startsWith('usb:'));
+            }
+            document.querySelectorAll('.input-source-tab').forEach(tab => tab.disabled = busy);
+            enableBrowserCameras.disabled = busy;
+            startBtn.disabled = busy || (!rtsp && (!selected?.value || selected.disabled));
+            cameraSelect.title = selected?.text || '';
+            if (cameraError) cameraHint.textContent = cameraError;
+            else if (busy && usbCameras.length) cameraHint.textContent = 'Stop before switching to or from a Jetson webcam.';
+            else if (selected?.disabled) cameraHint.textContent = 'Reconnect this camera or choose another one.';
+            else if (browserError || usbError) cameraHint.textContent = browserError || usbError;
+            else if (selected?.value.startsWith('usb:')) cameraHint.textContent = 'Connected directly to the Jetson via USB.';
+            else if (usbCameras.length) cameraHint.textContent = 'Jetson USB webcams are also available in this list.';
+            else cameraHint.textContent = 'Select a webcam for VLM analysis.';
+            cameraHint.style.color = cameraError ? 'var(--warning-color)' : '';
+        }
+
+        function populateCameras() {
+            if (isAnalysisStarting || isAnalysisRunning) return;
+            const previous = cameraSelect.selectedOptions[0];
+            const choices = new Map([...browserCameras, ...usbCameras]);
+            const options = Array.from(choices, ([id, name]) => new Option(name, id));
+            // Never silently substitute another camera after a disconnect.
+            if (previous?.value && !choices.has(previous.value)) {
+                const offline = new Option(previous.dataset.offline || previous.text, previous.value);
+                offline.dataset.offline = offline.text;
+                offline.text += ' (disconnected)';
+                options.push(offline);
+            }
+            if (!options.length) options.push(new Option('No cameras detected', ''));
+            cameraSelect.replaceChildren(...options);
+            // Browser enumeration and USB discovery can finish in either order.
+            if (previous?.value && (cameraChosen || previous.dataset.offline || !choices.has(previous.value))) {
+                cameraSelect.value = previous.value;
+            }
+            syncCameraControls();
+        }
+
+        async function enumerateCameras(requestPermission = false) {
+            if (!navigator.mediaDevices?.enumerateDevices) {
+                browserError = 'Webcams on this computer require HTTPS or localhost.';
+                populateCameras();
+                return;
+            }
+            let probe;
             try {
-                // Request permission first to get device labels
-                const tempStream = await navigator.mediaDevices.getUserMedia({ video: true });
-                tempStream.getTracks().forEach(track => track.stop());
-
-                // Now enumerate with labels
+                if (requestPermission) probe = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
                 const devices = await navigator.mediaDevices.enumerateDevices();
-                const videoDevices = devices.filter(device => device.kind === 'videoinput');
-
-                const cameraSelect = document.getElementById('cameraSelect');
-                cameraSelect.innerHTML = '';
-
-                if (videoDevices.length === 0) {
-                    cameraSelect.innerHTML = '<option value="">No cameras found</option>';
-                    return;
-                }
-
-                videoDevices.forEach((device, index) => {
-                    const option = document.createElement('option');
-                    option.value = device.deviceId;
-                    option.text = device.label || `Camera ${index + 1}`;
-                    cameraSelect.appendChild(option);
-                });
-
-                // Select first camera by default
-                selectedCameraId = videoDevices[0].deviceId;
-                console.log(`Found ${videoDevices.length} camera(s)`);
-            } catch (err) {
-                console.error('Error enumerating cameras:', err);
-                document.getElementById('cameraSelect').innerHTML = '<option value="">Error detecting cameras</option>';
+                const inputs = devices.filter(device => device.kind === 'videoinput');
+                browserCameras = inputs.filter(device => device.deviceId).map((device, i) =>
+                    ['webrtc:' + device.deviceId, device.label || 'Camera ' + (i + 1)]);
+                enableBrowserCameras.hidden = inputs.length > 0 && inputs.every(device => device.deviceId && device.label);
+                browserError = '';
+            } catch (error) {
+                enableBrowserCameras.hidden = false;
+                browserError = browserCameraMessage(error);
+            } finally {
+                probe?.getTracks().forEach(track => track.stop());
+                populateCameras();
             }
         }
 
-        // Handle camera selection change
-        document.getElementById('cameraSelect').addEventListener('change', async (e) => {
-            selectedCameraId = e.target.value;
-            console.log('Selected camera:', selectedCameraId);
+        let checkingUsb = false;
+        async function refreshUsbCameras() {
+            if (checkingUsb || isAnalysisStarting || isAnalysisRunning) return;
+            checkingUsb = true;
+            try {
+                const response = await fetch('/api/usb-cameras', { cache: 'no-store', signal: AbortSignal.timeout(15000) });
+                if (!response.ok) throw new Error('USB discovery unavailable');
+                const { cameras } = await response.json();
+                const next = cameras.filter(device => typeof device?.device_id === 'string' && /^video[0-9]+$/.test(device.device_id)).map(device => {
+                    const id = device.device_id;
+                    const name = device.label && device.label !== id ? device.label + ' (' + id + ')' : id;
+                    return ['usb:' + id, 'Jetson USB · ' + name];
+                });
+                // Keep an open dropdown intact when polling finds no changes.
+                if (!usbError && JSON.stringify(next) === JSON.stringify(usbCameras)) return;
+                usbError = '';
+                usbCameras = next;
+            } catch {
+                if (usbError) return;
+                usbError = 'Could not check Jetson USB cameras. Retrying…';
+            } finally {
+                checkingUsb = false;
+            }
+            populateCameras();
+        }
+
+        enableBrowserCameras.addEventListener('click', () => {
+            cameraChosen = Boolean(cameraSelect.value);
+            cameraError = '';
+            enumerateCameras(true);
+        });
+        navigator.mediaDevices?.addEventListener?.('devicechange', () => enumerateCameras());
+
+        function browserCameraMessage(error) {
+            if (error.name === 'NotReadableError' || error.name === 'AbortError') {
+                return 'Could not open this webcam. Close any other app using it and try again.';
+            }
+            if (error.name === 'NotAllowedError') return 'Allow camera access for this site in your browser settings.';
+            if (error.name === 'OverconstrainedError' || error.name === 'NotFoundError') {
+                return 'This webcam is unavailable. Reconnect it or choose another camera.';
+            }
+            return error.message || 'Could not open the webcam on this computer.';
+        }
+
+        async function openBrowserCamera() {
+            const constraints = {
+                video: {
+                    deviceId: { exact: cameraSelect.value.slice('webrtc:'.length) },
+                    width: { ideal: 1280 },
+                    height: { ideal: 720 }
+                },
+                audio: false
+            };
+            // The OS may still be releasing the previous capture on a quick restart.
+            try {
+                return await navigator.mediaDevices.getUserMedia(constraints);
+            } catch (error) {
+                if (error.name !== 'NotReadableError' && error.name !== 'AbortError') throw error;
+                await new Promise(resolve => setTimeout(resolve, 400));
+                return navigator.mediaDevices.getUserMedia(constraints);
+            }
+        }
+
+        function previewBrowserCamera(stream) {
+            localStream = stream;
+            videoElement.srcObject = stream;
+            videoElement.play().catch(error => {
+                if (localStream !== stream) return;
+                cameraError = 'Could not play the webcam preview. ' + error.message;
+                syncCameraControls();
+            });
+            stream.getVideoTracks()[0].addEventListener('ended', () => {
+                if (localStream !== stream) return;
+                cameraError = 'The webcam stopped. Reconnect it or choose another camera.';
+                stop();
+            }, { once: true });
+        }
+
+        cameraSelect.addEventListener('change', async () => {
+            cameraChosen = true;
+            cameraError = '';
+            syncCameraControls();
 
             // If already running, switch camera
-            if (isAnalysisRunning && localStream) {
+            if (isAnalysisRunning && localStream && cameraSelect.value.startsWith('webrtc:')) {
+                const peer = peerConnection;
+                cameraSelect.disabled = true;
                 try {
-                    // Stop current stream
                     localStream.getTracks().forEach(track => track.stop());
-
-                    // Get new stream with selected camera
-                localStream = await navigator.mediaDevices.getUserMedia({
-                    video: {
-                            deviceId: { exact: selectedCameraId },
-                        width: { ideal: 1280 },
-                        height: { ideal: 720 }
-                        }
-                    });
-
-                    // Update video element
-                    videoElement.srcObject = localStream;
-
-                    // Replace track in peer connection
-                    const videoTrack = localStream.getVideoTracks()[0];
-                    const sender = peerConnection.getSenders().find(s => s.track && s.track.kind === 'video');
-                    if (sender) {
-                        await sender.replaceTrack(videoTrack);
-                        console.log('Camera switched successfully');
+                    const next = await openBrowserCamera();
+                    if (peer !== peerConnection) {
+                        next.getTracks().forEach(track => track.stop());
+                        return;
                     }
+                    previewBrowserCamera(next);
+                    const videoTrack = localStream.getVideoTracks()[0];
+                    const sender = peer.getSenders().find(s => s.track?.kind === 'video');
+                    await sender.replaceTrack(videoTrack);
                 } catch (err) {
-                    console.error('Error switching camera:', err);
-                    alert('Failed to switch camera: ' + err.message);
+                    if (peer === peerConnection) {
+                        cameraError = browserCameraMessage(err);
+                        await stop();
+                    }
+                } finally {
+                    if (peer === peerConnection) syncCameraControls();
                 }
             }
 
             // Trigger flash animation
-            const cameraSelect = document.getElementById('cameraSelect');
             cameraSelect.classList.add('applied');
             setTimeout(() => {
                 cameraSelect.classList.remove('applied');
@@ -782,8 +894,7 @@ After commands, explain: obstacles detected, clearance margins, goal inference, 
         });
 
         // Also trigger flash on blur (when dropdown closes)
-        document.getElementById('cameraSelect').addEventListener('blur', () => {
-            const cameraSelect = document.getElementById('cameraSelect');
+        cameraSelect.addEventListener('blur', () => {
             if (cameraSelect.value) {
                 // Trigger flash animation
                 cameraSelect.classList.add('applied');
@@ -819,6 +930,7 @@ After commands, explain: obstacles detected, clearance margins, goal inference, 
                 // Update active tab
                 document.querySelectorAll('.input-source-tab').forEach(t => t.classList.remove('active'));
                 tab.classList.add('active');
+                syncCameraControls();
 
                 // Show/hide controls
                 if (source === 'webcam') {
@@ -1085,8 +1197,13 @@ After commands, explain: obstacles detected, clearance margins, goal inference, 
             }
         }
 
-        // Release the enumeration probe before an unattended kiosk starts capture.
-        const camerasReady = enumerateCameras();
+        // Only the opt-in kiosk requests browser permission on load. USB discovery
+        // does not depend on permission, a local camera or a secure browser context.
+        syncCameraControls();
+        const camerasReady = enumerateCameras(autoStart);
+        refreshUsbCameras();
+        setInterval(() => { if (!document.hidden) refreshUsbCameras(); }, 3000);
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshUsbCameras(); });
 
         // The shared theme controller updates the shell; keep platform artwork in sync.
         window.addEventListener('webui:themechange', () => {
@@ -2125,7 +2242,10 @@ After commands, explain: obstacles detected, clearance margins, goal inference, 
                     }
                     if (autoStartPending) {
                         autoStartPending = false;
-                        camerasReady.then(() => start());
+                        // An existing browser kiosk must never open a different camera by accident.
+                        camerasReady.then(() => {
+                            if (cameraSelect.value.startsWith('webrtc:')) start();
+                        });
                     }
                 } else if (data.type === 'model_updated') {
                     // Model was updated on server
@@ -2154,217 +2274,120 @@ After commands, explain: obstacles detected, clearance margins, goal inference, 
             };
         }
 
-        // Start - dispatch to webcam or RTSP based on active tab
+        // Server webcams and RTSP share a receive-only peer. Browser device IDs stay local.
         async function start() {
-            if (isAnalysisStarting || isAnalysisRunning) return;
+            if (isAnalysisStarting || isAnalysisRunning || startBtn.disabled) return;
+            const rtsp = document.querySelector('.input-source-tab.active').dataset.source === 'rtsp';
+            const usb = !rtsp && cameraSelect.value.startsWith('usb:');
+            const browserCamera = !usb && !rtsp;
+            if (!rtsp) cameraChosen = true;
+            cameraError = '';
+            const source = {};
+            if (rtsp) {
+                source.rtsp_url = rtspUrlInput.value.trim();
+                if (!source.rtsp_url) {
+                    alert('Please enter an RTSP URL');
+                    return;
+                }
+            } else if (usb) {
+                source.usb_device_id = cameraSelect.value.slice('usb:'.length);
+            } else if (['localhost', '127.0.0.1', '[::1]'].includes(location.hostname)) {
+                // Use the grid's direct connection on a local WebUI or SSH tunnel.
+                source.local_ice = true;
+            }
+
             isAnalysisStarting = true;
-            startBtn.disabled = true;
             temporalHasResult = false;
             temporalContext.hidden = true;
+            syncCameraControls();
             syncTemporalControls();
             showTemporalContext();
             try {
-                const activeTab = document.querySelector('.input-source-tab.active');
-                const inputSource = activeTab ? activeTab.getAttribute('data-source') : 'webcam';
-                if (inputSource === 'webcam') await startWebcam();
-                else if (inputSource === 'rtsp') await startRTSP();
+                if (!websocket || websocket.readyState !== WebSocket.OPEN) connectWebSocket();
+                if (browserCamera) {
+                    updateStatus('Requesting camera...', 'processing');
+                    previewBrowserCamera(await openBrowserCamera());
+                    browserError = '';
+                }
+
+                updateStatus(usb ? 'Opening Jetson USB camera...' : 'Connecting...', 'processing');
+                const peer = new RTCPeerConnection({
+                    iceServers: usb || source.local_ice ? [] : [{ urls: 'stun:stun.l.google.com:19302' }]
+                });
+                peerConnection = peer;
+                if (localStream) {
+                    localStream.getTracks().forEach(track => peer.addTrack(track, localStream));
+                } else {
+                    peer.addTransceiver('video', { direction: 'recvonly' });
+                }
+                peer.ontrack = event => {
+                    // The server returns the original video. Keep the zero-latency local
+                    // preview for a browser webcam even if its return stream is delayed.
+                    if (browserCamera || peer !== peerConnection || event.track.kind !== 'video') return;
+                    videoElement.srcObject = event.streams[0] || new MediaStream([event.track]);
+                    videoElement.play().catch(error => console.error('Error playing video:', error));
+                };
+                peer.oniceconnectionstatechange = peer.onconnectionstatechange = () => {
+                    if (peer !== peerConnection) return;
+                    if ([peer.iceConnectionState, peer.connectionState].some(state =>
+                        ['disconnected', 'failed', 'closed'].includes(state))) {
+                        stop();
+                        updateStatus('Disconnected', 'disconnected');
+                    }
+                };
+
+                await peer.setLocalDescription(await peer.createOffer());
+                // /offer exchanges SDP once. Include the browser's connection candidates.
+                if (!rtsp && peer.iceGatheringState && peer.iceGatheringState !== 'complete') {
+                    await new Promise(resolve => {
+                        const finish = () => {
+                            clearTimeout(timer);
+                            peer.removeEventListener('icegatheringstatechange', check);
+                            resolve();
+                        };
+                        const check = () => { if (peer.iceGatheringState === 'complete') finish(); };
+                        const timer = setTimeout(finish, 3000);
+                        peer.addEventListener('icegatheringstatechange', check);
+                    });
+                }
+                if (peer !== peerConnection) return;
+                const response = await fetch('/offer', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        sdp: peer.localDescription.sdp,
+                        type: peer.localDescription.type,
+                        ...source,
+                        temporal: temporalConfiguration(),
+                        stream_id: streamId
+                    })
+                });
+                const answer = await response.json();
+                if (!response.ok) throw new Error(answer.error || 'Failed to start camera analysis');
+                if (peer !== peerConnection) return;
+                await peer.setRemoteDescription(new RTCSessionDescription({ type: answer.type, sdp: answer.sdp }));
+                if (peer !== peerConnection) return;
+
+                stopBtn.disabled = false;
+                isAnalysisRunning = true;
+                if (rtsp) {
+                    rtspUrlInput.disabled = true;
+                    document.getElementById('testRtspBtn').disabled = true;
+                }
+                updateStatus('Streaming', 'connected');
+            } catch (error) {
+                await stop();
+                updateStatus(`Error: ${error.message}`, 'disconnected');
+                if (rtsp) alert('Failed to connect to RTSP stream: ' + error.message);
+                if (!rtsp) cameraError = usb ? error.message : browserCameraMessage(error);
             } finally {
                 isAnalysisStarting = false;
-                startBtn.disabled = isAnalysisRunning;
+                syncCameraControls();
                 syncTemporalControls();
                 if (!isAnalysisRunning) temporalContext.hidden = true;
             }
         }
 
-        // Start WebRTC (Webcam mode)
-        async function startWebcam() {
-            try {
-                if (!websocket || websocket.readyState !== WebSocket.OPEN) {
-                    connectWebSocket();
-                }
-
-                updateStatus('Requesting camera...', 'processing');
-
-                // Use selected camera or default
-                const videoConstraints = {
-                    width: { ideal: 1280 },
-                    height: { ideal: 720 }
-                };
-
-                if (selectedCameraId) {
-                    videoConstraints.deviceId = { exact: selectedCameraId };
-                }
-
-                localStream = await navigator.mediaDevices.getUserMedia({
-                    video: videoConstraints,
-                    audio: false
-                });
-                videoElement.srcObject = localStream;
-
-                updateStatus('Connecting...', 'processing');
-
-                peerConnection = new RTCPeerConnection({
-                    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-                });
-
-                localStream.getTracks().forEach(track => {
-                    peerConnection.addTrack(track, localStream);
-                });
-
-                peerConnection.ontrack = (event) => {
-                    console.log('Received remote track');
-                    if (event.track.kind === 'video') {
-                        videoElement.srcObject = event.streams[0];
-                        // Explicitly play to ensure continuous frame flow
-                        videoElement.play().catch(err => {
-                            console.error('Error playing video:', err);
-                        });
-                    }
-                };
-
-                peerConnection.oniceconnectionstatechange = () => {
-                    console.log('ICE connection state:', peerConnection.iceConnectionState);
-                    switch (peerConnection.iceConnectionState) {
-                        case 'connected':
-                            updateStatus('Streaming', 'connected');
-                            break;
-                        case 'disconnected':
-                        case 'failed':
-                        case 'closed':
-                            updateStatus('Disconnected', 'disconnected');
-                            stop();
-                            break;
-                    }
-                };
-
-                const offer = await peerConnection.createOffer();
-                await peerConnection.setLocalDescription(offer);
-
-                const response = await fetch('/offer', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    },
-                    body: JSON.stringify({
-                        sdp: peerConnection.localDescription.sdp,
-                        type: peerConnection.localDescription.type,
-                        temporal: temporalConfiguration(),
-                        stream_id: streamId,
-                    }),
-                });
-
-                const answer = await response.json();
-                if (!response.ok) throw new Error(answer.error || 'Failed to start camera analysis');
-                await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: answer.type, sdp: answer.sdp }));
-
-                startBtn.disabled = true;
-                stopBtn.disabled = false;
-                isAnalysisRunning = true;
-                updateStatus('Streaming', 'connected');
-
-            } catch (error) {
-                console.error('Error starting webcam:', error);
-                await stop();
-                updateStatus(`Error: ${error.message}`, 'disconnected');
-            }
-        }
-
-        // Start RTSP mode
-        async function startRTSP() {
-            try {
-                if (!websocket || websocket.readyState !== WebSocket.OPEN) {
-                    connectWebSocket();
-                }
-
-                const rtspUrl = document.getElementById('rtspUrl').value.trim();
-
-                if (!rtspUrl) {
-                    alert('Please enter an RTSP URL');
-                    return;
-                }
-
-                updateStatus('Connecting to RTSP stream...', 'processing');
-
-                // Create WebRTC peer connection (no local stream needed for RTSP)
-                peerConnection = new RTCPeerConnection({
-                    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-                });
-
-                // Receive processed video from server
-                peerConnection.ontrack = (event) => {
-                    console.log('Received RTSP stream from server');
-                    if (event.track.kind === 'video') {
-                        videoElement.srcObject = event.streams[0];
-                        // Explicitly play the video to ensure continuous frame flow
-                        videoElement.play().catch(err => {
-                            console.error('Error playing video:', err);
-                        });
-                        updateStatus('Streaming', 'connected');
-                    }
-                };
-
-                peerConnection.oniceconnectionstatechange = () => {
-                    console.log('ICE connection state:', peerConnection.iceConnectionState);
-                    switch (peerConnection.iceConnectionState) {
-                        case 'connected':
-                            updateStatus('Streaming', 'connected');
-                            break;
-                        case 'disconnected':
-                        case 'failed':
-                        case 'closed':
-                            updateStatus('Disconnected', 'disconnected');
-                            stop();
-                            break;
-                    }
-                };
-
-                // Create offer (recvonly - we're only receiving video from server)
-                peerConnection.addTransceiver('video', { direction: 'recvonly' });
-                const offer = await peerConnection.createOffer();
-                await peerConnection.setLocalDescription(offer);
-
-                // Send offer with RTSP URL to server
-                const response = await fetch('/offer', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        sdp: peerConnection.localDescription.sdp,
-                        type: peerConnection.localDescription.type,
-                        rtsp_url: rtspUrl,
-                        temporal: temporalConfiguration(),
-                        stream_id: streamId
-                    })
-                });
-
-                if (!response.ok) {
-                    const error = await response.json();
-                    throw new Error(error.error || 'Failed to connect to RTSP stream');
-                }
-
-                const answer = await response.json();
-                if (!response.ok) throw new Error(answer.error || 'Failed to start camera analysis');
-                await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: answer.type, sdp: answer.sdp }));
-
-                startBtn.disabled = true;
-                stopBtn.disabled = false;
-                isAnalysisRunning = true;
-
-                // Disable RTSP URL field and Test button while streaming
-                rtspUrlInput.disabled = true;
-                document.getElementById('testRtspBtn').disabled = true;
-
-            } catch (error) {
-                console.error('Error starting RTSP:', error);
-                updateStatus(`Error: ${error.message}`, 'disconnected');
-                alert('Failed to connect to RTSP stream: ' + error.message);
-                if (peerConnection) {
-                    peerConnection.close();
-                    peerConnection = null;
-                }
-            }
-        }
-
-        // Stop (handles both webcam and RTSP)
         async function stop() {
             if (fadeTimeout) {
                 clearTimeout(fadeTimeout);
@@ -2377,17 +2400,21 @@ After commands, explain: obstacles detected, clearance margins, goal inference, 
                 localStream = null;
             }
 
-            // Close WebRTC peer connection (used by both webcam and RTSP)
+            // Ignore any queued events from the old peer after an immediate restart.
             if (peerConnection) {
+                peerConnection.ontrack = null;
+                peerConnection.onconnectionstatechange = null;
+                peerConnection.oniceconnectionstatechange = null;
                 peerConnection.close();
                 peerConnection = null;
             }
 
             videoElement.srcObject = null;
 
-            startBtn.disabled = false;
             stopBtn.disabled = true;
             isAnalysisRunning = false;
+            if (!isAnalysisStarting) populateCameras();
+            refreshUsbCameras();
             temporalHasResult = false;
             temporalContext.hidden = true;
             syncTemporalControls();
@@ -2418,6 +2445,9 @@ After commands, explain: obstacles detected, clearance margins, goal inference, 
 
         startBtn.addEventListener('click', start);
         stopBtn.addEventListener('click', stop);
+        window.addEventListener('pagehide', () => {
+            if (peerConnection || localStream) stop();
+        });
 
         // Load on page load
         window.addEventListener('load', async () => {

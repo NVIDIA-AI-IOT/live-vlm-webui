@@ -85,7 +85,6 @@ Ctrl+C stops this foreground server and releases its sessions.
 | `LIVE_VLM_TRT_RUNTIME_PREFIX` | Optional TensorRT extraction prefix override; used with `LIVE_VLM_TRT_CUDA_ROOT`. Retail defaults to the prepared checkout `.models/thor-runtime`. |
 | `LIVE_VLM_TRT_CUDA_ROOT` | Optional matching CUDA directory override; the prepared default is `.models/thor-runtime/usr/local/cuda-13.2`. |
 | `LIVE_VLM_TRT_IN_IMAGE` | `1` only if the selected image already contains the matching TensorRT/CUDA runtime. |
-| `LIVE_VLM_DEMO_MAX_SIZE` | Optional recorded-video playback bound, e.g. `640x360`. |
 
 Paths are relative to the invoking directory or absolute; the checkout itself
 is located relative to the script. Paths with spaces are supported. The
@@ -191,11 +190,6 @@ local engine hash `489f06f684e1482697224dd30482523f50a7040a739ac5206afeedd27520c
 identifies the prior T5000/L4T39.2.1 build; that ignored local file is not required
 by a clean deployment.
 
-For recorded store video, `LIVE_VLM_DEMO_MAX_SIZE=640x360` bounds the **whole
-frame** before either analysis. Native 25 FPS files are not duplicated to raise
-the frame rate. This setting does not change physical/browser/RTSP camera
-resolution. See the [recorded source guide](retail-demo.md).
-
 The TensorRT runtime keeps the network on CUDA, then transfers its raw outputs
 to the CPU for the existing Ultralytics suppression and original-resolution
 mask operations. This reduces GPU contention with Cosmos. Eight representative
@@ -252,7 +246,7 @@ sampling. The VLM result never holds up publication of that masked frame.
 
 ```mermaid
 flowchart LR
-    Source["Browser WebRTC, Jetson USB, RTSP, or recorded demo"] --> Frame["Host av.VideoFrame\noriginal dimensions, pts, time_base"]
+    Source["Browser WebRTC, Jetson USB or RTSP"] --> Frame["Host av.VideoFrame\noriginal dimensions, pts, time_base"]
     Frame --> Queue["Per-camera queue\nlatest pending frame only"]
     Queue --> Pace["Per-camera target_fps pacing\ndefault 25"]
     Pace --> BGR["Host uint8 BGR copies\nup to 4 compatible H × W × 3 frames"]

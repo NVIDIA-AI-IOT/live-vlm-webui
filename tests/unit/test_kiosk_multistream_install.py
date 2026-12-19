@@ -166,7 +166,7 @@ def test_reinstall_preserves_browser_display_and_unknown_settings(account):
     config.parent.mkdir(parents=True)
     original = "KIOSK_BROWSER='/custom browser'\nKIOSK_DISPLAY_MODE=window\nMY_SETTING=keep\n"
     config.write_text(original)
-    for source, count in (("usb", "2"), ("store", "4")):
+    for source, count in (("usb", "2"), ("auto", "4")):
         result = install(
             account, "--multi-stream", "--source", source, "--cameras", count, "--no-start"
         )
@@ -174,7 +174,7 @@ def test_reinstall_preserves_browser_display_and_unknown_settings(account):
     text = config.read_text()
     assert text.startswith(original)
     assert text.count(kiosk.BEGIN) == 1
-    assert "KIOSK_SOURCE=store" in text
+    assert "KIOSK_SOURCE=auto" in text
     assert "KIOSK_CAMERAS=4" in text
     assert text.count("MY_SETTING=keep") == 1
 
@@ -227,7 +227,14 @@ def test_installed_server_wrapper_delegates_to_the_shared_thor_profile(account, 
     assert str(account.repo) in event["args"]
 
 
-@pytest.mark.parametrize("options", [["--source", "usb"], ["--multi-stream", "--cameras", "3"]])
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--source", "usb"],
+        ["--multi-stream", "--cameras", "3"],
+        ["--multi-stream", "--source", "store"],
+    ],
+)
 def test_invalid_feature_options_fail_before_preparation(account, options):
     assert install(account, *options).returncode == 2
     assert not account.events.exists()
@@ -370,7 +377,7 @@ def test_compatible_lan_only_ui_is_preserved_but_cannot_serve_localhost_kiosk(
 
 def test_graphical_reconfigure_restarts_only_when_managed_preset_changes(account):
     account.env["DISPLAY"] = ":7"
-    choices = [("usb", "2", "restart"), ("usb", "2", "start"), ("store", "4", "restart")]
+    choices = [("usb", "2", "restart"), ("usb", "2", "start"), ("auto", "4", "restart")]
     for source, cameras, operation in choices:
         result = install(account, "--multi-stream", "--source", source, "--cameras", cameras)
         assert result.returncode == 0, result.stderr
@@ -387,14 +394,14 @@ def test_no_start_profile_change_defers_browser_restart_until_next_normal_instal
     account.events.write_text("")
     assert (
         install(
-            account, "--multi-stream", "--source", "store", "--cameras", "4", "--no-start"
+            account, "--multi-stream", "--source", "auto", "--cameras", "4", "--no-start"
         ).returncode
         == 0
     )
     commands = [event["args"] for event in events_for(account) if event["action"] == "systemctl"]
     assert commands == [["--user", "daemon-reload"]]
     assert (account.home / ".config/live-vlm-webui/kiosk-profile.pending").exists()
-    assert install(account, "--multi-stream", "--source", "store", "--cameras", "4").returncode == 0
+    assert install(account, "--multi-stream", "--source", "auto", "--cameras", "4").returncode == 0
     commands = [event["args"] for event in events_for(account) if event["action"] == "systemctl"]
     assert commands[-1] == ["--user", "restart", "live-vlm-kiosk-browser.service"]
 
@@ -412,7 +419,7 @@ def test_camera_change_refreshes_browser_without_restarting_model_or_ui(account)
     account.env["DISPLAY"] = ":7"
     assert install(account, "--multi-stream", "--source", "usb", "--cameras", "2").returncode == 0
     account.events.write_text("")
-    assert install(account, "--multi-stream", "--source", "store", "--cameras", "4").returncode == 0
+    assert install(account, "--multi-stream", "--source", "auto", "--cameras", "4").returncode == 0
     commands = [event["args"] for event in events_for(account) if event["action"] == "systemctl"]
     restarts = [command for command in commands if "restart" in command]
     assert restarts == [["--user", "restart", "live-vlm-kiosk-browser.service"]]

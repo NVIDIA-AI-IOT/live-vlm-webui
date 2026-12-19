@@ -7,41 +7,26 @@ The main video continues while the VLM generates the description; the UI labels
 these results **VLM Output** and displays the age of the observed frame.
 There is no separate segmentation inset in the current workspace.
 
-## Start the recorded demonstration
+## Start a live session
 
-Start with the [Thor installation guide](../setup/thor-deployment.md) to prepare
-the application and configure a VLM endpoint. The optional
-[Cosmos setup](cosmos-edge-demo.md) describes using a local Cosmos server.
-Open **https://JETSON_IP:8090/multi-camera**, using your Jetson’s address,
-or **https://localhost:8090/multi-camera** in a browser on that Jetson. Accept the development certificate, select two or four
-cameras, choose **Store demo**, and keep segmentation and **Live descriptions**
-enabled. Use **Fast actions** for 32-token descriptions with a 512-pixel maximum
-VLM image edge and temperature 0, then click **Start cameras**. Each camera can
-override the shared prompt and keeps its own responses and recent observations.
-The deployed retail profile suggests **5% Confidence**, including when recorded
-clips are selected manually. This reduces intermittent missing masks in these
-close-up recordings. It can also admit more false detections; adjust Confidence
-for the intended camera scene. Manual choices survive model checks and preset
-selection. The generic PyTorch store preset suggests 10%, and the general JSON
-API default remains 25%.
+Follow the [Thor installation guide](../setup/thor-deployment.md) to prepare
+the application and configure the VLM endpoint. For a local Cosmos server,
+see [Cosmos setup](cosmos-edge-demo.md).
 
-The current realtime launch uses a 640×360 playback bound for the complete
-recorded frame; it feeds both segmentation and VLM sampling and fills the
-normal main-video tile. The UI states that bound separately from each model's
-analysis size. `LIVE_VLM_DEMO_MAX_SIZE=960x540` restores the larger default
-playback size at the next application launch. See the
-[retail runtime settings](segmentation.md#build-the-optimized-retail-model-on-the-destination-thor).
+Open [Multi-stream](multi-camera.md) and select two or four live inputs.
+Choose **Object masks** and **VLM inference** with the segmentation model
+installed. Select **Fast actions** for a 32-token limit, a 512-pixel maximum
+VLM image edge and temperature zero. Start the cameras. Each feed can
+override the shared prompt and keeps separate results and observations.
 
-The four preferred Pexels recordings, `store-25-1` through `store-25-4`, provide
-native 25 FPS input. Earlier Intel `retail-*` clips remain available at their
-native 24 FPS. Replay is capped at 25 FPS and keeps output timestamps monotonic
-across loops; slower clips are not duplicated to meet that cap. These are recorded demonstrations, not synchronized physical
-cameras or a live Micro Center installation. See [footage setup, available
-clips, and attribution](retail-demo.md).
+The optimized retail profile suggests **5% Confidence**. Tune confidence for
+your scene to balance missed masks and false detections. See the
+[retail runtime settings](segmentation.md#build-the-optimized-retail-model-on-the-destination-thor)
+and [historical measurements](retail-demo.md) for context.
 
 Settings remain visible when streams connect. Select **Focus view** to give
 the videos more room on the tested desktop layout; **Show settings** returns
-to configuration, custom prompts, and history. **Stop all** remains available. Source and inference
+to configuration, custom prompts, and history. **Stop** remains available. Source and inference
 changes apply after stopping and starting a new session. Stopping releases the
 camera resources and clears video, progress, and freshness indicators.
 
@@ -103,7 +88,7 @@ cameras or sessions do not create additional model replicas. See the
 
 ```mermaid
 flowchart LR
-    Source["Camera or recorded source"] --> Queue["Latest pending frame per camera"]
+    Source["Live camera source"] --> Queue["Latest pending frame per camera"]
     Queue --> YOLO["YOLOE CUDA batch<br/>up to 4 compatible frames"]
     YOLO --> Completed["Segmentation completed<br/>original frame identity retained"]
     Completed --> Masked["Masks on their matching frame"]

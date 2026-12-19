@@ -57,9 +57,13 @@ Object.defineProperty(navigator, 'mediaDevices', {value: {
   async enumerateDevices() {
     window.__browserEnumerations += 1;
     if (window.__browserEnumerationDelay) await new Promise(resolve => setTimeout(resolve, window.__browserEnumerationDelay));
-    const devices = window.__permission ? Array.from({length: window.__browserCameraCount}, (_, index) => ({
+    // Before permission a browser can report one anonymous camera, even
+    // when several devices are attached. No entry means no local camera.
+    if (!window.__permission) return window.__browserCameraCount
+      ? [{kind: 'videoinput', deviceId: '', groupId: '', label: ''}] : [];
+    const devices = Array.from({length: window.__browserCameraCount}, (_, index) => ({
       kind: 'videoinput', deviceId: `usb-${index + 1}`, groupId: `physical-${index + 1}`, label: `USB ${index + 1}`,
-    })) : [];
+    }));
     if (devices.length) devices.push({...devices[0], deviceId: 'alias-for-first-camera'});
     return devices;
   },
@@ -71,6 +75,18 @@ Object.defineProperty(navigator, 'mediaDevices', {value: {
   addEventListener(...args) { window.__cameraDeviceEvents.addEventListener(...args); },
 }});
 """
+
+
+async def wait_for_pickers(page, values):
+    """Wait for discovery to assign the expected devices in camera order."""
+    await page.wait_for_function(
+        """expected => {
+            const fields = [...document.querySelectorAll('.camera-picker')];
+            return fields.length === expected.length &&
+                fields.every((field, i) => field.value === expected[i]);
+        }""",
+        arg=values,
+    )
 
 
 async def main():
@@ -139,20 +155,8 @@ async def main():
                 finally:
                     state["usb_catalog_active"] -= 1
             if path == "/api/demo/videos":
-                return await request.fulfill(
-                    json={
-                        "max_fps": 25,
-                        "videos": [
-                            {
-                                "demo_id": f"clip-{i}",
-                                "available": True,
-                                "source_fps": 25,
-                                "preferred_for_realtime": True,
-                            }
-                            for i in range(1, state.get("clips", 4) + 1)
-                        ],
-                    }
-                )
+                state["requested_recordings"] = True
+                return await request.fulfill(status=404)
             if path.startswith("/api/multi-camera/sessions"):
                 if request.request.method == "GET":
                     return await request.fulfill(
@@ -231,6 +235,7 @@ async def main():
         await load()
         assert not state["created"]
         assert await page.locator("#camera-grid").get_attribute("data-count") == "2"
+        assert await page.locator("#enable-cameras").is_visible()
         assert await page.locator("#video-understanding").input_value() == "single"
         assert await page.locator("#temporal-window").input_value() == "4"
         checks.append("normal page defaults unchanged")
@@ -238,22 +243,22 @@ async def main():
         for count in (2, 4):
             await load("?test_cameras=0", origin="https://jetson.example.test", usb_cameras=count)
             await page.locator("#two-cameras" if count == 2 else "#four-cameras").click()
-            before_refresh = state.get("usb_catalog_requests", 0)
-            await page.locator("#usb-cameras").click()
-            await page.wait_for_function(
-                "!document.querySelector('#usb-cameras').disabled && [...document.querySelectorAll('.source')].every(item => item.value === 'usb')"
+            await wait_for_pickers(page, [f"usb:video{index * 2}" for index in range(count)])
+            assert state["usb_catalog_requests"] >= 1
+            assert not await page.locator(
+                "#jetson-usb, #jetson-usb-status, #refresh-jetson-usb"
+            ).count()
+            assert not await page.get_by_text(f"{count} cameras detected", exact=True).count()
+            # An empty local camera list can also mean the browser has withheld
+            # all entries until permission is granted. Access stays optional.
+            assert await page.locator("#enable-cameras").is_visible()
+            assert await page.locator("#start").is_enabled()
+            assert not state["created"], "Discovering Jetson cameras must wait for Start"
+            assert await page.locator(".camera-picker").evaluate_all(
+                """items => items.every(item =>
+                    item.selectedOptions[0].textContent.startsWith('Jetson USB · HD Pro Webcam C920'))"""
             )
-            assert state["usb_catalog_requests"] > before_refresh
-            assert not state["created"], "Selecting Jetson cameras must wait for Start"
-            assert await page.locator(".source").evaluate_all(
-                "items => items.every(item => item.value === 'usb')"
-            )
-            assert await page.locator(".usb-device").evaluate_all(
-                "items => items.map(item => item.value)"
-            ) == [f"video{index * 2}" for index in range(count)]
-            assert "HD Pro Webcam C920" in await page.locator(".usb-device").first.text_content()
-            assert await page.locator(".usb-field").first.is_visible()
-            assert not await page.locator(".device-field").first.is_visible()
+            assert not await page.locator("#usb-cameras, .source-controls").count()
             await page.locator("#start").click()
             await connected()
             assert [camera["usb_device_id"] for camera in state["created"][0]["cameras"]] == [
@@ -273,78 +278,46 @@ async def main():
 
         await load("?test_cameras=0", usb_cameras=2)
         await page.locator("#four-cameras").click()
-        await page.locator("#usb-cameras").click()
-        await page.wait_for_function(
-            "document.querySelector('#usb-selection-status').textContent.includes('2 of 4')"
-        )
-        assert await page.locator("#notice").is_hidden()
-        assert await page.locator(".source").evaluate_all(
-            "items => items.every(item => item.value === 'usb')"
-        )
-        assert await page.locator(".usb-device").evaluate_all(
-            "items => items.map(item => item.value)"
-        ) == ["video0", "video2", "", ""]
+        await wait_for_pickers(page, ["usb:video0", "usb:video2", "", ""])
         assert await page.locator("#start").is_disabled()
-        assert "2 of 4" in await page.locator("#usb-selection-status").text_content()
-        assert await page.locator("#camera-3-usb-hint").is_visible()
-        assert await page.locator("#camera-4-usb-hint").is_visible()
         assert not state["created"]
         assert await page.evaluate("window.__cameraRequests.length") == 0
-        checks.append(
-            "insufficient Jetson USB cameras enter USB mode with distinct available devices, local guidance and Start disabled"
-        )
+        checks.append("two USB cameras leave two open slots in the four-camera layout")
 
         await page.locator("#two-cameras").click()
-        await page.locator("#usb-cameras").click()
-        await page.wait_for_function(
-            "!document.querySelector('#usb-cameras').disabled && [...document.querySelectorAll('.source')].every(item => item.value === 'usb')"
+        await wait_for_pickers(page, ["usb:video0", "usb:video2"])
+        second = page.locator("#camera-2-picker")
+        assert await second.locator('option[value="usb:video0"]').is_disabled()
+        await second.evaluate(
+            """field => {
+                field.value = 'usb:video0';
+                field.dispatchEvent(new Event('change', {bubbles: true}));
+            }"""
         )
-        assert await page.locator('#camera-2-usb option[value="video0"]').is_disabled()
-        await page.locator("#camera-2-usb").evaluate(
-            "element => { element.value = 'video0'; element.dispatchEvent(new Event('change', {bubbles: true})); }"
-        )
-        assert await page.locator("#camera-2-usb").input_value() == "video2"
-        # Keep configuration validation as a second defense if DOM values change
-        # without normal input events; no duplicate session may reach the server.
-        await page.locator("#camera-2-usb").evaluate("element => { element.value = 'video0'; }")
-        await page.locator("#start").click()
-        await page.wait_for_function(
-            "document.querySelector('#notice').textContent.includes('different Jetson USB device')"
-        )
+        # A forced change cannot assign the same physical camera twice.
+        assert await second.input_value() == "usb:video2"
         assert not state["created"]
         assert await page.evaluate("window.__cameraRequests.length") == 0
-        checks.append(
-            "assigned USB choices are disabled in other tiles and duplicate configuration is rejected before session creation"
-        )
+        checks.append("assigned USB choices are disabled and cannot duplicate another feed")
 
-        await page.locator("#camera-2-usb").select_option("video2")
         state["usb_cameras"] = 1
         await page.locator("#start").click()
         await page.wait_for_function(
-            "document.querySelector('#notice').textContent.includes('select an available USB camera')"
+            "document.querySelector('#camera-2-picker').selectedOptions[0]?.disabled"
         )
+        assert await page.locator("#start").is_disabled()
         assert not state["created"]
+        assert "available USB camera" in await page.locator("#notice").text_content()
         checks.append("Start refreshes Jetson devices and rejects a disconnected camera")
 
         await load("?test_cameras=0", usb_cameras=1)
-        await page.locator("#usb-cameras").click()
-        await page.wait_for_function("document.querySelector('#camera-2-source').value === 'usb'")
-        assert await page.locator(".usb-device").evaluate_all(
-            "items => items.map(item => item.value)"
-        ) == ["video0", ""]
-        assert await page.locator('#camera-2-usb option[value="video0"]').is_disabled()
-        assert await page.locator("#camera-2-usb-hint").is_visible()
-        assert "1 of 2" in await page.locator("#usb-selection-status").text_content()
+        await wait_for_pickers(page, ["usb:video0", ""])
+        assert await second.locator('option[value="usb:video0"]').is_disabled()
         assert await page.locator("#start").is_disabled()
         assert not state["created"]
         state["usb_cameras"] = 2
-        await page.wait_for_function("document.querySelector('#camera-2-usb').value === 'video2'")
+        await wait_for_pickers(page, ["usb:video0", "usb:video2"])
         assert await page.locator("#start").is_enabled()
-        assert not await page.locator("#usb-selection-status").is_visible()
-        assert not await page.locator("#camera-2-usb-hint").is_visible()
-        assert await page.locator(
-            "#notice"
-        ).is_hidden(), "Do not retain a stale USB count notice after hotplug"
         assert not state["created"], "A manual page must wait for Start after hotplug"
         await page.locator("#start").click()
         await connected()
@@ -353,71 +326,102 @@ async def main():
             "video2",
         ]
         await stopped()
-        checks.append(
-            "one-camera USB layout waits visibly and enables a complete distinct pair after hotplug without auto-start"
-        )
+        checks.append("a second connected camera completes the pair without auto-start")
+
         state["usb_device_ids"] = ["video0", "video4"]
-        await page.locator("#usb-cameras").click()
         await page.wait_for_function(
-            "document.querySelector('#usb-selection-status').textContent.includes('reconnect the missing camera')"
+            "document.querySelector('#camera-2-picker').selectedOptions[0]?.disabled"
         )
-        assert await page.locator("#camera-2-usb").input_value() == ""
-        assert "disconnected" in await page.locator("#camera-2-usb-hint").text_content()
+        assert await second.input_value() == "usb:video2"
+        assert "disconnected" in (await second.locator("option:checked").text_content()).lower()
         assert await page.locator("#start").is_disabled()
         state["usb_device_ids"] = ["video0", "video2"]
-        await page.wait_for_function("document.querySelector('#camera-2-usb').value === 'video2'")
-        assert await page.locator("#start").is_enabled()
+        await page.wait_for_function("!document.querySelector('#start').disabled")
+        await wait_for_pickers(page, ["usb:video0", "usb:video2"])
         assert len(state["created"]) == 1
-        checks.append(
-            "a remembered missing USB camera stays reserved instead of silently selecting a replacement and is restored on return"
-        )
+        checks.append("a missing USB camera stays reserved and is restored on return")
 
         await load("?test_cameras=0", usb_cameras=2)
-        await page.locator("#usb-cameras").click()
-        await page.wait_for_function("!document.querySelector('#start').disabled")
-        await page.locator("#camera-2-usb").select_option("")
-        assert await page.locator("#camera-2-usb").input_value() == ""
+        await wait_for_pickers(page, ["usb:video0", "usb:video2"])
+        await second.select_option("")
+        assert await second.input_value() == ""
         assert await page.locator("#start").is_disabled()
         await page.locator("#four-cameras").click()
         await page.locator("#two-cameras").click()
         await page.wait_for_timeout(3200)
-        assert (
-            await page.locator("#camera-2-usb").input_value() == ""
-        ), "A manual clear must survive refresh and layout changes"
-        await page.locator("#camera-1-source").select_option("rtsp")
+        assert await second.input_value() == "", "An explicit clear must survive layout and refresh"
+        first = page.locator("#camera-1-picker")
+        await first.select_option("rtsp")
         await page.locator("#camera-1-rtsp").fill("rtsp://camera.example/live")
-        assert await page.locator('#camera-2-usb option[value="video0"]').is_enabled()
-        await page.locator("#camera-2-usb").select_option("video0")
+        assert await second.locator('option[value="usb:video0"]').is_enabled()
+        await second.select_option("usb:video0")
         assert await page.locator("#start").is_enabled()
-        assert not await page.locator("#usb-selection-status").is_visible()
-        await page.locator("#camera-1-source").select_option("usb")
-        assert await page.locator("#camera-1-usb").input_value() == "video2"
-        assert await page.locator("#camera-2-usb").input_value() == "video0"
-        await page.locator("#camera-1-source").select_option("rtsp")
+        await first.select_option("usb:video2")
+        await wait_for_pickers(page, ["usb:video2", "usb:video0"])
+        await first.select_option("rtsp")
+        assert await page.locator("#camera-1-rtsp").input_value() == "rtsp://camera.example/live"
         await page.locator("#start").click()
         await connected()
         assert [camera["source"] for camera in state["created"][0]["cameras"]] == ["rtsp", "usb"]
         assert state["created"][0]["cameras"][1]["usb_device_id"] == "video0"
         await stopped()
-        checks.append(
-            "manual USB clearing persists and mixed sources free devices without stealing an existing USB selection"
-        )
+        checks.append("clearing persists and mixed sources release the previous camera")
 
-        await load("?test_cameras=0", usb_error=True)
-        await page.locator("#usb-cameras").click()
-        await page.wait_for_function(
-            "document.querySelector('#notice').textContent.includes('USB discovery unavailable')"
-        )
+        async with page.expect_response(
+            lambda response: urlparse(response.url).path == "/api/usb-cameras"
+            and response.status == 503
+        ):
+            await load("?test_cameras=0", usb_error=True)
+        failed_requests = state["usb_catalog_requests"]
         assert not state["created"]
-        assert await page.locator("#usb-cameras").is_enabled()
-        checks.append("USB discovery failures remain visible and allow retry")
+        await wait_for_pickers(page, ["", ""])
+        assert await first.is_enabled()
+        assert await first.locator('option[value="rtsp"]').count() == 1
+        assert await page.locator("#start").is_disabled()
+        state["usb_error"] = False
+        await wait_for_pickers(page, ["usb:video0", "usb:video2"])
+        assert state["usb_catalog_requests"] > failed_requests
+        assert await page.locator("#start").is_enabled()
+        assert await page.evaluate("window.__cameraRequests.length") == 0
+        assert not state["created"]
+        checks.append("USB discovery failure leaves RTSP available and automatically retries")
+
+        await load(usb_cameras=1)
+        await page.locator("#enable-cameras").click()
+        await first.locator('option[value="webrtc:usb-1"]').wait_for(state="attached")
+        assert await first.locator('option[value="usb:video0"]').count() == 1
+        assert await first.locator('option[value="webrtc:alias-for-first-camera"]').count() == 0
+        # Make space to pick any device, regardless of which catalog loaded first.
+        await second.select_option("")
+        await first.select_option("webrtc:usb-1")
+        await second.select_option("usb:video0")
+        assert await second.locator('option[value="webrtc:usb-1"]').is_disabled()
+        assert await first.locator('option[value="usb:video0"]').is_disabled()
+        assert await page.locator("#enable-cameras").is_hidden()
+        await page.locator("#start").click()
+        await connected()
+        payload = state["created"][0]["cameras"]
+        assert [item["source"] for item in payload] == ["webrtc", "usb"]
+        assert payload[1]["usb_device_id"] == "video0"
+        assert "usb-1" not in json.dumps(payload)
+        requests = await page.evaluate("window.__cameraRequests")
+        assert [req["video"]["deviceId"]["exact"] for req in requests[1:]] == ["usb-1"]
+        assert await page.evaluate("window.__transceiverRequests.length") == 1
+        await stopped()
+        await wait_for_pickers(page, ["webrtc:usb-1", "usb:video0"])
+        checks.append("browser and Jetson inputs share a picker and keep browser IDs local")
 
         await load("?demo=store&cameras=4&autostart=1&temporal=1")
+        assert "Invalid demo link" in await page.locator("#notice").text_content()
+        assert not state.get("requested_recordings") and not state["created"]
+        checks.append("retired recording links cannot fetch a catalog or open a stream")
+
+        await load("?kiosk=1&demo=usb&cameras=4&autostart=1&temporal=1", usb_cameras=4)
         await connected()
         assert len(state["created"]) == 1
         payload = state["created"][0]
         assert len(payload["cameras"]) == 4
-        assert len({camera["demo_id"] for camera in payload["cameras"]}) == 4
+        assert len({camera["usb_device_id"] for camera in payload["cameras"]}) == 4
         assert payload["vlm"]["model"] == "test-cosmos"
         assert payload["vlm"]["backend"] == "edgellm"
         assert payload["vlm"]["max_tokens"] == 32
@@ -425,42 +429,42 @@ async def main():
         assert payload["segmentation"]["imgsz"] == 480
         assert payload["segmentation"]["classes"] == ["person", "shopping cart"]
         assert payload["temporal"] == {"enabled": True, "window_seconds": 2, "sample_fps": 2}
-        assert "autostart" not in page.url
         assert await page.locator("body").evaluate(
             "element => element.classList.contains('presentation-view')"
         )
         await stopped()
         assert state["deleted"] == [payload["session_id"]]
-        await page.reload()
-        await page.wait_for_function(
-            "document.querySelector('#notice').textContent.includes('Store demo ready')"
-        )
-        assert len(state["created"]) == 1
-        checks.append(
-            "four streams wait for readiness, apply settings, clean up, and do not autostart on refresh"
-        )
+        checks.append("four USB streams wait for model readiness, apply settings and clean up")
 
-        await load("?demo=store&cameras=2&autostart=1&temporal=0")
+        await load("?kiosk=1&demo=usb&cameras=2&autostart=1&temporal=0")
         await connected()
         assert len(state["created"][0]["cameras"]) == 2
         assert not state["created"][0]["temporal"]["enabled"]
         await stopped()
         checks.append("two-stream single-frame preset")
 
-        await load("?demo=usb&autostart=1")
+        await load("?demo=usb&autostart=1", usb_cameras=0)
         await page.wait_for_function(
             "document.querySelector('#notice').textContent.includes('USB demo ready')"
         )
         assert not state["created"]
         assert await page.evaluate("window.__cameraRequests.length") == 0
         assert await page.locator("#camera-grid").get_attribute("data-count") == "2"
+        assert "autostart" not in page.url
+        await page.locator("#enable-cameras").click()
+        await wait_for_pickers(page, ["webrtc:usb-1", "webrtc:usb-2"])
         await page.locator("#start").click()
         await connected()
         assert all(camera["source"] == "webrtc" for camera in state["created"][0]["cameras"])
         requests = await page.evaluate("window.__cameraRequests")
         assert [item["video"]["deviceId"]["exact"] for item in requests[1:]] == ["usb-1", "usb-2"]
         await stopped()
-        checks.append("USB waits for user permission and selects distinct cameras")
+        await page.reload()
+        await page.wait_for_function(
+            "document.querySelector('#notice').textContent.includes('USB demo ready')"
+        )
+        assert len(state["created"]) == 1
+        checks.append("USB waits for permission, selects distinct cameras and stays off on reload")
 
         for count, streams in ((2, 2), (3, 2), (4, 4)):
             await load(
@@ -495,11 +499,12 @@ async def main():
                 f"?kiosk=1&demo=auto&cameras=auto&autostart=1&test_cameras={count}",
                 usb_cameras=count,
             )
-            await connected()
-            assert len(state["created"][0]["cameras"]) == 4
-            assert all(camera["source"] == "demo" for camera in state["created"][0]["cameras"])
+            await page.wait_for_function(
+                "document.getElementById('notice').textContent.includes('Waiting for 2 USB cameras')"
+            )
+            assert not state["created"] and not state.get("requested_recordings")
             await stopped()
-        checks.append("kiosk without two cameras automatically uses four store videos")
+        checks.append("automatic kiosk waits for live cameras when fewer than two are connected")
 
         async def device_change():
             before = state.get("usb_catalog_requests", 0)
@@ -521,18 +526,22 @@ async def main():
             raise AssertionError(f"Expected {count} sessions; got {len(state['created'])}")
 
         await load("?test_cameras=0", usb_cameras=0)
-        await page.locator("#camera-1-source").select_option("usb")
         state["usb_cameras"] = 2
-        await page.wait_for_function("document.querySelector('#camera-1-usb').value === 'video0'")
-        assert await page.locator("#camera-2-usb").input_value() == "video2"
+        await wait_for_pickers(page, ["usb:video0", "usb:video2"])
         assert not state["created"] and await page.evaluate("window.__cameraRequests.length") == 0
-        await page.locator("#camera-1-usb").select_option("video2")
+        await second.select_option("")
+        await first.select_option("usb:video2")
+        await second.select_option("usb:video0")
         state["usb_cameras"] = 1
         await device_change()
-        await page.wait_for_function("document.querySelector('#camera-1-usb').value === ''")
+        await page.wait_for_function(
+            "document.querySelector('#camera-1-picker').selectedOptions[0]?.disabled"
+        )
+        assert await first.input_value() == "usb:video2"
         state["usb_cameras"] = 2
         await device_change()
-        await page.wait_for_function("document.querySelector('#camera-1-usb').value === 'video2'")
+        await page.wait_for_function("!document.querySelector('#start').disabled")
+        await wait_for_pickers(page, ["usb:video2", "usb:video0"])
         assert not state["created"]
         checks.append(
             "idle polling discovers hotplugged Jetson cameras and restores selected IDs after unplug/replug without capture"
@@ -558,12 +567,10 @@ async def main():
         )
 
         for offer_delay in (1.2, 0):
-            await load(offer_delay=offer_delay)
+            await load(offer_delay=offer_delay, usb_cameras=0)
             await page.locator("#enable-cameras").click()
-            await page.wait_for_function("document.querySelector('#camera-1-device').value !== ''")
-            selections = await page.locator(".device").evaluate_all(
-                "items => items.map(item => item.value)"
-            )
+            selections = ["webrtc:usb-1", "webrtc:usb-2"]
+            await wait_for_pickers(page, selections)
             await page.evaluate("window.__browserEnumerationDelay = 600; window.__devicechange()")
             await page.locator("#start").click()
             # Capture has already opened both selected devices, while the earlier
@@ -575,7 +582,9 @@ async def main():
                 "Connecting cameras" if offer_delay else "Cameras connected"
             )
             assert (
-                await page.locator(".device").evaluate_all("items => items.map(item => item.value)")
+                await page.locator(".camera-picker").evaluate_all(
+                    "items => items.map(item => item.value)"
+                )
                 == selections
             )
             assert await page.evaluate("window.__cameraRequests.length") == 3
@@ -586,18 +595,17 @@ async def main():
         )
 
         await load("?test_cameras=0", usb_cameras=2)
-        await page.locator("#usb-cameras").click()
-        await page.wait_for_function("document.querySelector('#camera-1-source').value === 'usb'")
+        selections = ["usb:video0", "usb:video2"]
+        await wait_for_pickers(page, selections)
         await page.locator("#start").click()
         await connected()
-        selections = await page.locator(".usb-device").evaluate_all(
-            "items => items.map(item => item.value)"
-        )
         state["usb_cameras"] = 0
         await device_change()
         await page.wait_for_timeout(100)
         assert (
-            await page.locator(".usb-device").evaluate_all("items => items.map(item => item.value)")
+            await page.locator(".camera-picker").evaluate_all(
+                "items => items.map(item => item.value)"
+            )
             == selections
         )
         assert len(state["created"]) == 1 and not state["deleted"]
@@ -607,30 +615,29 @@ async def main():
         )
 
         await load("?kiosk=1&demo=auto&cameras=auto&autostart=1", usb_cameras=0)
-        await connected()
-        original = state["created"][0]["session_id"]
-        assert all(camera["source"] == "demo" for camera in state["created"][0]["cameras"])
+        await page.wait_for_function(
+            "document.querySelector('#notice').textContent.includes('Waiting for 2 USB cameras')"
+        )
+        assert not state["created"]
         state["usb_cameras"] = 2
         # Server polling must detect hotplug even when this browser emits no devicechange.
-        await created_count(2)
-        assert [camera["usb_device_id"] for camera in state["created"][1]["cameras"]] == [
+        await created_count(1)
+        original = state["created"][0]["session_id"]
+        assert [camera["usb_device_id"] for camera in state["created"][0]["cameras"]] == [
             "video0",
             "video2",
-        ]
-        assert state["session_events"][:3] == [
-            ["create", original],
-            ["delete", original],
-            ["create", state["created"][1]["session_id"]],
         ]
         assert await page.evaluate("window.__cameraRequests.length") == 0
         state["usb_cameras"] = 0
         await device_change()
-        await created_count(3)
-        assert all(camera["source"] == "demo" for camera in state["created"][2]["cameras"])
+        await page.wait_for_function(
+            "document.querySelector('#notice').textContent.includes('Waiting for 2 USB cameras')"
+        )
+        assert state["session_events"] == [["create", original], ["delete", original]]
         state["usb_device_ids"] = ["video4", "video6"]
         await device_change()
-        await created_count(4)
-        assert [camera["usb_device_id"] for camera in state["created"][3]["cameras"]] == [
+        await created_count(2)
+        assert [camera["usb_device_id"] for camera in state["created"][1]["cameras"]] == [
             "video4",
             "video6",
         ]
@@ -640,9 +647,9 @@ async def main():
         state["usb_device_ids"] = ["video0", "video2", "video4", "video6"]
         await device_change()
         await page.wait_for_timeout(3200)
-        assert len(state["created"]) == 4
+        assert len(state["created"]) == 2
         checks.append(
-            "zero-camera kiosk switches store to USB, deletes before replacing sessions, recovers unplug/replug, and explicit Stop cancels hotplug"
+            "kiosk waits for cameras, releases disconnected sessions, recovers and honors Stop"
         )
 
         await load("?kiosk=1&demo=auto&cameras=auto&autostart=1", usb_cameras=2)
@@ -687,10 +694,10 @@ async def main():
             "Stop during initial discovery prevents a late catalog response from starting a session"
         )
 
-        await load("?kiosk=1&demo=auto&autostart=1", usb_cameras=0)
+        await load("?kiosk=1&demo=auto&autostart=1", usb_cameras=2)
         await connected()
         state["delete_delay"] = 0.6
-        state["usb_cameras"] = 2
+        state["usb_cameras"] = 4
         await device_change()
         await page.wait_for_function(
             "document.querySelector('#session-status').textContent === 'Stopping cameras'"
@@ -702,10 +709,10 @@ async def main():
             "Stop during automatic handoff cancels replacement after pending session cleanup"
         )
 
-        await load("?kiosk=1&demo=auto&autostart=1", usb_cameras=0)
+        await load("?kiosk=1&demo=auto&autostart=1", usb_cameras=2)
         await connected()
         state["fail_delete"] = True
-        state["usb_cameras"] = 2
+        state["usb_cameras"] = 4
         await device_change()
         await page.wait_for_function(
             "document.querySelector('#notice').textContent.includes('could not confirm session cleanup')"
@@ -736,17 +743,15 @@ async def main():
             "automatic kiosk retries initially unavailable USB discovery and model readiness"
         )
 
-        await load("?kiosk=1&demo=store&cameras=2&autostart=1", usb_cameras=0)
+        await load("?kiosk=1&demo=usb&cameras=2&autostart=1", usb_cameras=2)
         await connected()
         state["usb_cameras"] = 4
         await device_change()
         await page.wait_for_timeout(100)
         assert len(state["created"]) == 1 and not state["deleted"]
-        assert all(camera["source"] == "demo" for camera in state["created"][0]["cameras"])
+        assert len(state["created"][0]["cameras"]) == 2
         await stopped()
-        checks.append(
-            "an explicit store kiosk stays on recorded inputs when cameras are plugged in"
-        )
+        checks.append("an explicit two-camera kiosk keeps its layout when more cameras arrive")
 
         await load("?kiosk=1&demo=usb&cameras=2&autostart=1", usb_cameras=2)
         await connected()
@@ -788,7 +793,7 @@ async def main():
             "a failed USB camera in a reconnect snapshot recovers with unchanged device IDs after releasing the old session"
         )
 
-        await load("?kiosk=1&demo=store&cameras=2&autostart=1")
+        await load("?kiosk=1&demo=usb&cameras=2&autostart=1")
         await connected()
         await page.evaluate(
             "window.__sockets.filter(socket => socket.url.includes('/api/multi-camera/')).at(-1).close()"
@@ -813,14 +818,15 @@ async def main():
         )
 
         for query in (
-            "?demo=store&cameras=3&autostart=1",
-            "?demo=store&demo=usb&autostart=1",
+            "?demo=usb&cameras=3&autostart=1",
+            "?demo=usb&demo=usb&autostart=1",
             "?demo=unknown&autostart=1",
-            "?demo=store&autostart=yes",
-            "?demo=store&temporal=invalid&autostart=1",
+            "?demo=usb&autostart=yes",
+            "?demo=usb&temporal=invalid&autostart=1",
             "?demo=auto&cameras=auto&autostart=1",
             "?kiosk=1&kiosk=1&demo=auto&autostart=1",
-            "?kiosk=yes&demo=store&autostart=1",
+            "?kiosk=yes&demo=usb&autostart=1",
+            "?kiosk=1&demo=store&autostart=1",
         ):
             await load(query)
             assert "Invalid demo link" in await page.locator("#notice").text_content()
@@ -830,17 +836,18 @@ async def main():
         checks.append("invalid or non-demo query never starts inference")
 
         for options, message in (
-            ({"clips": 2}, "needs 4 different clips"),
             ({"model_available": False}, "The VLM is unavailable"),
             ({"segmentation_available": False}, "Object masks are unavailable"),
         ):
-            await load("?demo=store&cameras=4&autostart=1", **options)
-            await page.wait_for_function("!document.querySelector('#start').disabled")
-            assert message in await page.locator("#notice").text_content()
+            await load("?demo=usb&cameras=4&autostart=1", usb_cameras=4, **options)
+            await page.wait_for_function(
+                "expected => document.querySelector('#notice').textContent.includes(expected)",
+                arg=message,
+            )
             assert not state["created"]
         checks.append("missing prerequisites do not create partial sessions")
 
-        await load("?demo=store&cameras=4&autostart=1", fail_offer=True)
+        await load("?kiosk=1&demo=usb&cameras=4&autostart=1", usb_cameras=4, fail_offer=True)
         await page.wait_for_function(
             "document.querySelector('#notice').textContent.includes('Test camera connection failed')"
         )

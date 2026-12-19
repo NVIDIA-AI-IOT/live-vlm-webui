@@ -3,10 +3,13 @@
 import asyncio
 
 import pytest
+from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription
 
-from live_vlm_webui import multi_camera
+from live_vlm_webui import multi_camera, server
+from live_vlm_webui.vlm_service import VLMService
 from tests.integration import test_multi_camera as camera_tests
 from tests.integration.test_retail_demo import preview
+from tests.integration.test_temporal_api import wait_until
 
 client = camera_tests.client
 inference_api = camera_tests.inference_api
@@ -40,6 +43,122 @@ async def test_usb_catalog_is_server_catalog(client, usb_sources):
     assert response.status == 200
     assert (await response.json())["cameras"] == usb_sources[0]
     assert not usb_sources[1], "Listing devices must not start a camera"
+
+
+async def test_browser_camera_infers_with_usb_present_without_consuming_return_video(
+    client, usb_sources, inference_api, monkeypatch
+):
+    """Single camera displays the local stream while the server analyzes the upload."""
+    defaults = VLMService("test-model", api_base=inference_api.api_base)
+    monkeypatch.setattr(server, "vlm_service", defaults)
+    peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+    source = camera_tests.SyntheticCamera(brightness=60)
+    peer.addTrack(source)
+    try:
+        await peer.setLocalDescription(await peer.createOffer())
+        response = await client.post(
+            "/offer",
+            json={
+                "type": "offer",
+                "sdp": peer.localDescription.sdp,
+                "stream_id": "browser-webcam",
+                "local_ice": True,
+            },
+        )
+        assert response.status == 200
+        await peer.setRemoteDescription(RTCSessionDescription(**await response.json()))
+        await asyncio.wait_for(inference_api.arrivals.get(), timeout=5)
+        assert not usb_sources[1]
+        assert list(client.app[server.SINGLE_PROCESSORS_KEY].values()) == ["browser-webcam"]
+    finally:
+        await peer.close()
+        source.stop()
+        await defaults.client.close()
+    await wait_until(lambda: not server.pcs)
+    assert not client.app[server.SINGLE_PROCESSORS_KEY]
+
+
+@pytest.fixture
+async def single_usb():
+    peer = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+    try:
+        peer.addTransceiver("video", direction="recvonly")
+        await peer.setLocalDescription(await peer.createOffer())
+        yield peer, {
+            "type": "offer",
+            "sdp": peer.localDescription.sdp,
+            "stream_id": "single-webcam",
+            "usb_device_id": "video0",
+        }
+    finally:
+        await peer.close()
+
+
+async def test_single_usb_preview_inference_and_device_ownership(
+    client, usb_sources, single_usb, inference_api, monkeypatch
+):
+    peer, offer = single_usb
+    tracks = usb_sources[1]
+    defaults = VLMService("test-model", api_base=inference_api.api_base)
+    monkeypatch.setattr(server, "vlm_service", defaults)
+    try:
+        response = await client.post("/offer", json=offer)
+        answer = await response.json()
+        assert response.status == 200, answer
+        await peer.setRemoteDescription(RTCSessionDescription(**answer))
+        frame = await asyncio.wait_for(peer.getReceivers()[0].track.recv(), timeout=5)
+        assert (frame.width, frame.height) == (64, 48)
+        await asyncio.wait_for(inference_api.arrivals.get(), timeout=5)
+        assert list(client.app[server.SINGLE_PROCESSORS_KEY].values()) == ["single-webcam"]
+        # A second offer must not release the first owner's camera.
+        assert (await client.post("/offer", json=offer)).status == 409
+        assert (await client.post(BASE, json=usb_body())).status == 409
+        assert len(tracks) == 1
+        await peer.close()
+        await wait_until(lambda: not server.pcs)
+        assert tracks[0].readyState == "ended"
+        assert not client.app[server.SINGLE_PROCESSORS_KEY]
+        await camera_tests.create_session(client, usb_body())
+        assert (await client.post("/offer", json=offer)).status == 409
+        assert (await client.delete(f"{BASE}/test-session")).status == 200
+    finally:
+        await defaults.client.close()
+
+
+async def test_single_usb_rejects_invalid_offers_before_open(client, usb_sources, single_usb):
+    _, offer = single_usb
+    for override in (
+        {"usb_device_id": None},
+        {"usb_device_id": "../video0"},
+        {"usb_device_id": "video99"},
+        {"rtsp_url": "rtsp://camera/stream"},
+        {"sdp": offer["sdp"].replace("a=recvonly", "a=sendonly")},
+    ):
+        response = await client.post("/offer", json={**offer, **override})
+        assert response.status == 400 and (await response.json())["error"]
+    assert not usb_sources[1] and not server.pcs
+
+
+async def test_single_usb_failed_open_can_retry_and_unplug_releases_peer(
+    client, usb_sources, single_usb, monkeypatch
+):
+    _, offer = single_usb
+
+    async def unavailable(_device_id):
+        raise RuntimeError("USB device busy")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(multi_camera.USBVideoTrack, "create", staticmethod(unavailable))
+        response = await client.post("/offer", json=offer)
+        assert response.status == 502 and "USB camera" in (await response.json())["error"]
+    assert not server.pcs
+    assert (await client.post("/offer", json=offer)).status == 200
+    # aiortc ends the sender track on a device read failure, even if ICE remains active.
+    processor = next(iter(client.app[server.SINGLE_PROCESSORS_KEY]))
+    processor.stop()
+    await wait_until(lambda: not server.pcs)
+    assert usb_sources[1][0].readyState == "ended"
+    assert not client.app[server.SINGLE_PROCESSORS_KEY]
 
 
 @pytest.mark.parametrize("count", [2, 4])

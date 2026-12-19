@@ -4,13 +4,13 @@ Real end-to-end workflow tests with actual video input and VLM inference.
 These tests require:
 - Server running on localhost:8090
 - Ollama with VLM models (gemma3:4b, llama3.2-vision:11b)
-- Test video automatically downloaded and converted (default mode)
+- Chrome's synthetic webcam by default, or an optional local Y4M file
 
 These tests are LOCAL-ONLY (no GPU in CI) and create video recordings.
 
 **Usage:**
 
-  # Default: Automated test with fake video device (Y4M file)
+  # Default: Automated test with a synthetic webcam
   pytest tests/e2e/test_real_workflow.py::test_full_video_analysis_workflow -v -s
 
   # Optional: Test with REAL camera (/dev/video0 or OBS Virtual Camera)
@@ -31,18 +31,6 @@ import urllib.request
 from pathlib import Path
 
 
-# Test video file (HD 720p, publicly hosted, Creative Commons from Big Buck Bunny)
-# Using Google Cloud Storage which is fast and reliable
-TEST_VIDEO_URL = "http://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4"
-# Store in tests/ directory to avoid Playwright's test-results/ cleanup
-TEST_VIDEO_PATH = Path("tests/e2e/.test-data/test-video.mp4")
-
-# Alternative URLs (change TEST_VIDEO_URL if needed):
-# 1080p HD (~355MB): https://download.blender.org/demo/movies/BBB/bbb_sunflower_1080p_30fps_normal.mp4
-# 4K Ultra HD (~355MB): https://download.blender.org/demo/movies/BBB/bbb_sunflower_2160p_30fps_normal.mp4
-# 240p Low (~1MB): https://sample-videos.com/video123/mp4/240/big_buck_bunny_240p_1mb.mp4
-
-
 # Skip these tests in CI
 pytestmark = [
     pytest.mark.e2e,
@@ -52,124 +40,6 @@ pytestmark = [
         reason="Real workflow tests require GPU, Ollama, and video device",
     ),
 ]
-
-
-def download_test_video():
-    """Download test video file if it doesn't exist."""
-    # Ensure test-results directory exists
-    TEST_VIDEO_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    if TEST_VIDEO_PATH.exists():
-        size_mb = TEST_VIDEO_PATH.stat().st_size / 1024 / 1024
-        print(f"   ✅ Test video already exists: {TEST_VIDEO_PATH} ({size_mb:.1f} MB)")
-        return TEST_VIDEO_PATH
-
-    print(f"   📥 Downloading test video from {TEST_VIDEO_URL}...")
-    print(f"   This will download ~151 MB to {TEST_VIDEO_PATH}...")
-    try:
-        urllib.request.urlretrieve(TEST_VIDEO_URL, TEST_VIDEO_PATH)
-        print(
-            f"   ✅ Downloaded: {TEST_VIDEO_PATH} ({TEST_VIDEO_PATH.stat().st_size / 1024 / 1024:.1f} MB)"
-        )
-        return TEST_VIDEO_PATH
-    except Exception as e:
-        print(f"   ⚠️  Could not download test video: {e}")
-        return None
-
-
-def convert_to_y4m(source_video_path):
-    """
-    Convert test video to .y4m format for Chrome fake device.
-    Only converts first 30 seconds (video loops during the 45-60s test).
-
-    Note: Y4M is UNCOMPRESSED format (required by Chrome's --use-file-for-fake-video-capture)
-    Expected output: ~950 MB for 30 seconds at 720p30
-    (Full 9-minute video would be ~17 GB!)
-
-    The large file size is unavoidable - it's the price of automated E2E testing with real video.
-
-    Returns path to .y4m file or None if conversion fails.
-    """
-    import subprocess
-
-    # Store alongside the source video to avoid Playwright's test-results/ cleanup
-    y4m_path = Path("tests/e2e/.test-data/test-video.y4m")
-    y4m_path.parent.mkdir(parents=True, exist_ok=True)  # Ensure directory exists
-
-    # Check if already converted
-    if y4m_path.exists():
-        size_mb = y4m_path.stat().st_size / 1024 / 1024
-        print(f"   ✅ Y4M video already exists: {y4m_path} ({size_mb:.0f} MB)")
-        # Warn if file is suspiciously large (might be old full 9-minute version)
-        if size_mb > 2000:  # ~950 MB for 30s, so >2GB indicates full video
-            print(f"   ⚠️  Warning: File is very large ({size_mb:.0f} MB)")
-            print("   ⚠️  This might be the full 9-minute video. Consider regenerating:")
-            print(f"   ⚠️  rm {y4m_path} && pytest ...")
-        return y4m_path
-
-    # Check if source video exists
-    if not source_video_path or not Path(source_video_path).exists():
-        print(f"   ⚠️  Source video not found: {source_video_path}")
-        return None
-
-    print("   🎬 Converting first 30 seconds to Y4M format (takes ~20-30 seconds)...")
-    try:
-        # Convert first 30 seconds only (video loops during test)
-        result = subprocess.run(
-            [
-                "ffmpeg",
-                "-i",
-                str(source_video_path),
-                "-t",
-                "30",  # First 30 seconds (loops during 45-60s test)
-                "-pix_fmt",
-                "yuv420p",
-                "-y",  # Overwrite if exists
-                str(y4m_path),
-            ],
-            capture_output=True,
-            timeout=120,  # 2 minute timeout
-        )
-
-        if result.returncode == 0 and y4m_path.exists():
-            size_mb = y4m_path.stat().st_size / 1024 / 1024
-            print(f"   ✅ Converted to Y4M: {y4m_path} ({size_mb:.0f} MB, 30 seconds)")
-            return y4m_path
-        else:
-            error_msg = result.stderr.decode("utf-8", errors="ignore")[:300]
-            print(f"   ⚠️  FFmpeg conversion failed: {error_msg}")
-            return None
-    except FileNotFoundError:
-        print("   ⚠️  FFmpeg not found - install with: sudo apt-get install ffmpeg")
-        return None
-    except subprocess.TimeoutExpired:
-        print("   ⚠️  FFmpeg conversion timed out")
-        return None
-    except Exception as e:
-        print(f"   ⚠️  Error converting video: {e}")
-        return None
-
-
-@pytest.fixture(scope="session")
-def prepare_test_video():
-    """
-    Session-scoped fixture to download and convert test video once per test session.
-    Returns path to .y4m file ready for Chrome fake device.
-    """
-    print("\n📹 Preparing test video for Chrome fake device...")
-
-    # Step 1: Download source video if needed
-    source_video = download_test_video()
-    if not source_video:
-        pytest.skip("Could not download test video")
-
-    # Step 2: Convert to .y4m if needed
-    y4m_video = convert_to_y4m(source_video)
-    if not y4m_video:
-        pytest.skip("Could not convert video to Y4M format (ffmpeg required)")
-
-    print(f"✅ Test video ready: {y4m_video}\n")
-    return y4m_video
 
 
 @pytest.fixture(scope="function")
@@ -190,42 +60,18 @@ def browser_context_args(browser_context_args):
 
 
 @pytest.fixture(scope="session")
-def browser_type_launch_args(browser_type_launch_args, prepare_test_video):
-    """
-    Configure browser video source: fake device (default) or real camera.
-
-    **Default mode (fake device):**
-    Uses Chrome's built-in fake device with a .y4m video file for fully automated testing.
-
-    **Real camera mode:**
-    Set environment variable: USE_REAL_CAMERA=1
-    Uses /dev/video0 or OBS Virtual Camera for manual/realistic testing.
-    """
-    # Check if user wants to use real camera device
-    use_real_camera = os.getenv("USE_REAL_CAMERA", "0") == "1"
-
-    if use_real_camera:
-        print("📹 Using REAL camera device (/dev/video0 or OBS Virtual Camera)")
-        # Use real camera - browser will use /dev/video0 on Linux or default camera on other OS
-        return {
-            **browser_type_launch_args,
-            "args": [
-                "--use-fake-ui-for-media-stream",  # Auto-grant permissions (no prompt)
-                # No fake device - uses real camera
-            ],
-        }
-    else:
-        # Default: Use fake video device with test video file
-        test_video_path = prepare_test_video.absolute()
-        print(f"📹 Using FAKE video device (test video): {test_video_path}")
-        return {
-            **browser_type_launch_args,
-            "args": [
-                "--use-fake-ui-for-media-stream",  # Auto-grant permissions (no prompt)
-                "--use-fake-device-for-media-stream",  # Use fake video device
-                f"--use-file-for-fake-video-capture={test_video_path}",  # Feed test video
-            ],
-        }
+def browser_type_launch_args(browser_type_launch_args):
+    """Use Chrome's synthetic webcam unless a local file or camera is requested."""
+    args = ["--use-fake-ui-for-media-stream"]
+    if os.getenv("USE_REAL_CAMERA") != "1":
+        args.append("--use-fake-device-for-media-stream")
+        local_video = os.getenv("TEST_VIDEO_PATH")
+        if local_video:
+            path = Path(local_video).expanduser().resolve()
+            if path.suffix.lower() != ".y4m" or not path.is_file():
+                pytest.fail("TEST_VIDEO_PATH must point to an existing local .y4m file")
+            args.append(f"--use-file-for-fake-video-capture={path}")
+    return {**browser_type_launch_args, "args": args}
 
 
 @pytest.fixture(scope="module")
@@ -289,7 +135,6 @@ def check_requirements():
             print(f"   ⚠️  Error pulling {model}: {e}")
 
     print("✅ Requirements met: Server and Ollama are running")
-    print("ℹ️  Test video will be auto-downloaded and converted if needed")
 
 
 def test_full_video_analysis_workflow(page, check_requirements):

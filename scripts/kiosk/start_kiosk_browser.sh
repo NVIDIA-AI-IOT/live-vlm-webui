@@ -51,7 +51,7 @@ launch_url="${url}?autostart=1"
 case "${KIOSK_MODE:-single}" in
     single) ;;
     multi-stream)
-        case "${KIOSK_SOURCE:-auto}" in auto|usb|store) ;; *) echo 'KIOSK_SOURCE must be auto, usb, or store.' >&2; exit 1 ;; esac
+        case "${KIOSK_SOURCE:-auto}" in auto|usb) ;; *) echo 'KIOSK_SOURCE must be auto or usb.' >&2; exit 1 ;; esac
         case "${KIOSK_CAMERAS:-auto}" in auto|2|4) ;; *) echo 'KIOSK_CAMERAS must be auto, 2, or 4.' >&2; exit 1 ;; esac
         url="${url}multi-camera"
         launch_url="${url}?kiosk=1&demo=${KIOSK_SOURCE:-auto}&cameras=${KIOSK_CAMERAS:-auto}&autostart=1&temporal=1"

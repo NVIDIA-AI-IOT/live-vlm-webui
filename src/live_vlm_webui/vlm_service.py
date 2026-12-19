@@ -22,19 +22,23 @@ Handles async image analysis using any OpenAI-compatible VLM API
 import asyncio
 import base64
 import io
+import logging
 import math
+import re
 import time
-from openai import AsyncOpenAI
-from PIL import Image, ImageOps
 from fractions import Fraction
 from typing import Optional
-import logging
+from urllib.parse import urlsplit
+
+from openai import AsyncOpenAI
+from PIL import Image, ImageOps
 
 logger = logging.getLogger(__name__)
 
 TEMPORAL_MAX_FRAMES = 32
 TEMPORAL_MAX_SECONDS = 30.0
 TEMPORAL_VIDEO_TIME_BASE = Fraction(1, 90000)
+REASONING_EFFORTS = ("", "none", "low", "medium", "high")
 
 
 def _validate_temporal_frames(images, timestamps, backend):
@@ -176,6 +180,9 @@ class VLMService:
         backend: str = "openai",
         image_max_edge: int = 0,
         temperature: float = 0.7,
+        reasoning_effort: str = "",
+        debug_request: bool = False,
+        debug_response: bool = False,
     ):
         """
         Initialize VLM service
@@ -189,6 +196,9 @@ class VLMService:
             backend: Request dialect, either openai or edgellm
             image_max_edge: Resize VLM input to fit this edge; 0 retains input size
             temperature: Sampling temperature, from 0 to 2
+            reasoning_effort: Empty for model default, none for off, or low/medium/high
+            debug_request: Include a sanitized request in the camera result
+            debug_response: Include a sanitized response in the camera result
         """
         if backend not in ("openai", "edgellm"):
             raise ValueError("backend must be openai or edgellm")
@@ -204,6 +214,14 @@ class VLMService:
             or (not math.isfinite(temperature) or not 0 <= temperature <= 2)
         ):
             raise ValueError("temperature must be a finite number from 0 to 2")
+        if reasoning_effort not in REASONING_EFFORTS:
+            raise ValueError("Unsupported reasoning_effort")
+        if not isinstance(debug_request, bool) or not isinstance(debug_response, bool):
+            raise TypeError("Debug options must be boolean")
+        self.reasoning_effort = reasoning_effort
+        self.debug_request = debug_request
+        self.debug_response = debug_response
+        self.debug_payloads = {}
         self.image_max_edge = image_max_edge
         self.temperature = temperature
         self.backend = backend
@@ -222,6 +240,104 @@ class VLMService:
         self.total_inferences = 0
         self.total_inference_time = 0.0
         self._set_temporal_metrics()
+
+    def _safe_text(self, value, limit=4096):
+        """Limit diagnostics and avoid echoing credentials or inline media."""
+        value = str(value or "")
+        if self.api_key and self.api_key != "EMPTY":
+            value = value.replace(self.api_key, "[redacted]")
+        value = re.sub(r"(?i)(?:data:|https?://|rtsps?://)\S+", "[URL omitted]", value)
+        value = re.sub(
+            r"(?i)\b(?:bearer\s+|sk-|(?:api[_-]?key|token|password)\s*[:=]\s*)\S+",
+            "[redacted]",
+            value,
+        )
+        return value[:limit] + ("…" if len(value) > limit else "")
+
+    @staticmethod
+    def _description(response):
+        """Treat an exhausted reasoning budget as a recoverable camera error."""
+        choice = response.choices[0]
+        content = (choice.message.content or "").strip()
+        if not content:
+            if getattr(choice, "finish_reason", None) == "length":
+                raise ValueError(
+                    "No answer before the token limit. Increase Max Tokens or turn Thinking off."
+                )
+            raise ValueError("VLM returned an empty description")
+        return content
+
+    def _response_preview(self, response):
+        # Allowlist fields rather than dumping server-specific metadata, tool calls,
+        # or private reasoning. Only the first answer is displayed by the grid.
+        preview = {"model": self._safe_text(getattr(response, "model", self.model), 256)}
+        choices = getattr(response, "choices", None)
+        if choices:
+            choice = choices[0]
+            preview["choices"] = [
+                {
+                    "finish_reason": self._safe_text(getattr(choice, "finish_reason", None), 32),
+                    "message": {
+                        "role": "assistant",
+                        "content": self._safe_text(choice.message.content),
+                    },
+                }
+            ]
+        usage = getattr(response, "usage", None)
+        if usage:
+            preview["usage"] = {
+                key: getattr(usage, key)
+                for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if isinstance(getattr(usage, key, None), int)
+            }
+        return preview
+
+    async def _complete(self, messages):
+        """Use identical request controls for single frames and temporal windows."""
+        args = {"model": self.model, "max_tokens": self.max_tokens, "temperature": self.temperature}
+        extra = {}
+        if self.backend == "edgellm":
+            extra.update(reuse_context=False, cache_generated_tokens=False)
+        if self.reasoning_effort:
+            extra["reasoning_effort"] = self.reasoning_effort
+            # llama.cpp forwards non-none efforts to Jinja but uses a separate
+            # boolean to override its startup setting for an individual request.
+            if (
+                self.backend == "openai"
+                and urlsplit(self.api_base).hostname in ("localhost", "127.0.0.1", "::1")
+                and "gemma" in self.model.lower()
+            ):
+                extra["chat_template_kwargs"] = {"enable_thinking": self.reasoning_effort != "none"}
+        if self.debug_request:
+            # Content contains at most 32 frames. Never copy encoded frames into
+            # an event or modify the actual payload submitted to the VLM.
+            parts = []
+            for part in messages[0]["content"]:
+                kind = part["type"]
+                if kind == "text":
+                    parts.append({"type": kind, "text": self._safe_text(part["text"])})
+                else:
+                    parts.append({"type": kind, kind: {"url": "[media omitted]"}})
+            self.debug_payloads["debug_request"] = {
+                **args,
+                **extra,
+                "model": self._safe_text(self.model, 256),
+                "messages": [{"role": "user", "content": parts}],
+            }
+        try:
+            response = await self.client.chat.completions.create(
+                **args, messages=messages, **({"extra_body": extra} if extra else {})
+            )
+        except Exception as exc:
+            if self.debug_response:
+                self.debug_payloads["debug_response"] = {
+                    "error": type(exc).__name__,
+                    "status": getattr(exc, "status_code", None),
+                }
+            raise
+        if self.debug_response:
+            self.debug_payloads["debug_response"] = self._response_preview(response)
+        return response
 
     def _set_temporal_metrics(self, timestamps=None, *, attempted_video=False):
         """Metadata belongs to the last completed request, including an error."""
@@ -280,30 +396,14 @@ class VLMService:
                 }
             ]
 
-            # Call API
-            request_options = {}
-            if self.backend == "edgellm":
-                # Independent camera frames must not reuse conversation state.
-                request_options["extra_body"] = {
-                    "reuse_context": False,
-                    "cache_generated_tokens": False,
-                }
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                max_tokens=self.max_tokens,
-                temperature=self.temperature,
-                **request_options,
-            )
+            response = await self._complete(messages)
 
             # Calculate latency
             end_time = time.perf_counter()
             inference_time = end_time - start_time
 
             # Validate the response before counting a successful inference.
-            result = response.choices[0].message.content.strip()
-            if not result:
-                raise ValueError("VLM returned an empty description")
+            result = self._description(response)
 
             # Update metrics
             self.last_inference_time = inference_time
@@ -316,8 +416,9 @@ class VLMService:
 
         except Exception as e:
             self._set_temporal_metrics()
-            logger.error(f"Error analyzing image: {e}")
-            return f"Error: {str(e)}"
+            detail = self._safe_text(e)
+            logger.error("Error analyzing image: %s", detail)
+            return f"Error: {detail}"
 
     async def analyze_video(
         self,
@@ -341,23 +442,9 @@ class VLMService:
                 self.backend,
                 self.image_max_edge,
             )
-            request_options = {}
-            if self.backend == "edgellm":
-                request_options["extra_body"] = {
-                    "reuse_context": False,
-                    "cache_generated_tokens": False,
-                }
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": content}],
-                max_tokens=self.max_tokens,
-                temperature=self.temperature,
-                **request_options,
-            )
+            response = await self._complete([{"role": "user", "content": content}])
             inference_time = time.perf_counter() - start_time
-            result = response.choices[0].message.content.strip()
-            if not result:
-                raise ValueError("VLM returned an empty description")
+            result = self._description(response)
             self.last_inference_time = inference_time
             self.total_inferences += 1
             self.total_inference_time += inference_time
@@ -371,8 +458,9 @@ class VLMService:
             return result
         except Exception as exc:
             self._set_temporal_metrics(attempted_video=True)
-            logger.error("Error analyzing video: %s", exc)
-            return f"Error: {exc}"
+            detail = self._safe_text(exc)
+            logger.error("Error analyzing video: %s", detail)
+            return f"Error: {detail}"
 
     async def process_video(
         self,

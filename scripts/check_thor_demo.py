@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Check a running Thor demo; optionally run and clean up a 2/4-stream model smoke."""
+"""Check Thor service readiness, with optional live USB camera inference."""
 
 # SPDX-License-Identifier: Apache-2.0
 import argparse
 import json
 import math
+import re
 import ssl
 import time
 import urllib.error
@@ -13,9 +14,9 @@ import urllib.request
 import uuid
 
 
-def smoke(base, insecure=False, cameras=0, temporal=False, timeout=90):
-    if type(cameras) is not int or cameras not in (0, 2, 4):
-        raise ValueError("cameras must be 0 (readiness only), 2, or 4")
+def smoke(base, insecure=False, *, usb_cameras=0, temporal=False, timeout=90):
+    if type(usb_cameras) is not int or usb_cameras not in (0, 2, 4):
+        raise ValueError("usb_cameras must be 0 (readiness only), 2, or 4")
     if (
         isinstance(timeout, bool)
         or not isinstance(timeout, (int, float))
@@ -49,12 +50,19 @@ def smoke(base, insecure=False, cameras=0, temporal=False, timeout=90):
         "segmentation_backend": status.get("backend"),
         "inference_tested": False,
     }
-    if not cameras:
+    if not usb_cameras:
         return report
-    catalog = request("/api/demo/videos")
-    clips = [c for c in catalog["videos"] if c.get("available") and c.get("preferred_for_realtime")]
-    if len(clips) < cameras:
-        raise RuntimeError(f"Install {cameras} recorded store clips before this inference smoke")
+    devices = []
+    for camera in request("/api/usb-cameras").get("cameras", []):
+        device = camera.get("device_id") if isinstance(camera, dict) else None
+        if not isinstance(device, str) or not re.fullmatch(r"video[0-9]+", device):
+            continue
+        if device not in devices:
+            devices.append(device)
+        if len(devices) == usb_cameras:
+            break
+    if len(devices) < usb_cameras:
+        raise RuntimeError(f"Need {usb_cameras} USB cameras on the server, found {len(devices)}")
     session_id = "portability-check-" + uuid.uuid4().hex
     path = "/api/multi-camera/sessions/" + session_id
     segmentation = {
@@ -73,8 +81,8 @@ def smoke(base, insecure=False, cameras=0, temporal=False, timeout=90):
         "segmentation": segmentation,
         "temporal": {"enabled": temporal, "window_seconds": 2, "sample_fps": 2},
         "cameras": [
-            {"camera_id": f"camera-{i+1}", "source": "demo", "demo_id": clip["demo_id"]}
-            for i, clip in enumerate(clips[:cameras])
+            {"camera_id": f"camera-{i}", "source": "usb", "usb_device_id": device}
+            for i, device in enumerate(devices, start=1)
         ],
     }
     cleanup = True
@@ -94,7 +102,7 @@ def smoke(base, insecure=False, cameras=0, temporal=False, timeout=90):
             failures = [c.get("error") or c.get("segmentation", {}).get("error") for c in results]
             if any(failures):
                 raise RuntimeError(f"Camera inference failed: {failures}")
-            if len(results) == cameras and all(
+            if len(results) == usb_cameras and all(
                 c.get("metrics", {}).get("last_request_succeeded") is True
                 and c.get("segmentation", {}).get("metrics", {}).get("frames_completed", 0) > 0
                 and (not temporal or c["metrics"].get("temporal_enabled") is True)
@@ -136,11 +144,11 @@ def main():
         "--insecure", action="store_true", help="Accept the demo's self-signed certificate"
     )
     parser.add_argument(
-        "--cameras",
+        "--usb-cameras",
         type=int,
         choices=(2, 4),
         default=0,
-        help="Run real model inference on installed recorded clips (otherwise readiness only)",
+        help="Open the first 2 or 4 server USB cameras and send frames to the configured VLM",
     )
     parser.add_argument("--temporal", action="store_true")
     parser.add_argument("--timeout", type=int, default=90)
@@ -148,7 +156,14 @@ def main():
     try:
         print(
             json.dumps(
-                smoke(args.url, args.insecure, args.cameras, args.temporal, args.timeout), indent=2
+                smoke(
+                    args.url,
+                    args.insecure,
+                    usb_cameras=args.usb_cameras,
+                    temporal=args.temporal,
+                    timeout=args.timeout,
+                ),
+                indent=2,
             )
         )
     except (RuntimeError, ValueError, OSError) as error:

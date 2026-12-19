@@ -1,0 +1,138 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.multi-stream-page .camera-card {
+  container-type: inline-size;
+  container-name: camera;
+}
+.tile-tools {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 5px;
+}
+.tile-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  min-width: 28px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  color: var(--text-secondary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+}
+.tile-tool svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.tile-tool:disabled { cursor: default; opacity: .48; }
+.tile-tool[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent-color) 13%, var(--bg-primary));
+  color: var(--text-primary);
+  border-color: var(--accent-color);
+}
+.tile-tool:hover:enabled { border-color: var(--accent-color); }
+.multi-stream-page .description-heading { align-items: center; gap: 4px 8px; }
+.multi-stream-page .description-heading .vlm-metrics { margin-inline-end: auto; }
+.video-stage > .tile-tools {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+}
+.video-stage .tile-tool {
+  background: rgb(16 16 16 / 80%);
+  border-color: rgb(255 255 255 / 32%);
+  color: white;
+}
+.video-stage .tile-tool[aria-pressed="true"] {
+  background: var(--accent-color);
+  border-color: var(--accent-color);
+  color: #050505;
+}
+.video-stage .tile-tool:hover:enabled { border-color: var(--accent-color); }
+.multi-stream-page .tile-manual-copy { width: 100%; min-height: 4rem; margin: 8px 0; }
+@container camera (max-width: 430px) {
+  .camera-card .description-heading .tile-tool,
+  .camera-card .video-stage:not(:fullscreen, .tile-expanded) .tile-tool { padding: 4px; }
+  .camera-card .description-heading .tile-tool span,
+  .camera-card .video-stage:not(:fullscreen, .tile-expanded) .tile-tool span { display: none; }
+}
+
+/* Fullscreen is on the stage so live text stays visible above the video. */
+.tile-overlay { display: none; }
+.multi-stream-page .camera-grid .camera-card .video-stage:is(:fullscreen, .tile-expanded) {
+  position: fixed;
+  inset: 0;
+  height: 100dvh;
+  width: 100vw;
+  aspect-ratio: auto;
+  z-index: 10010;
+}
+body:has(.tile-expanded) { overflow: hidden; }
+.video-stage:is(:fullscreen, .tile-expanded) > .tile-tools {
+  top: 16px;
+  left: 16px;
+}
+.video-stage:is(:fullscreen, .tile-expanded) .tile-overlay {
+  display: block;
+  position: absolute;
+  bottom: max(3%, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  color: white;
+  background: rgb(0 0 0 / 82%);
+  border: 1px solid rgb(255 255 255 / 24%);
+  border-radius: 12px;
+  width: min(94%, 1120px);
+  padding: clamp(10px, 1.2vw, 20px);
+}
+.tile-overlay-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.tile-overlay-response {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin-top: 8px;
+  max-height: 30dvh;
+  overflow-y: auto;
+  font-size: clamp(17px, 1.5vw, 26px);
+  line-height: 1.4;
+}
+
+.multi-stream-page .tile-formatted { white-space: normal; }
+.tile-formatted > * + * { margin-top: .45em; }
+.tile-formatted :is(ul, ol) { padding-inline-start: 1.6em; }
+.tile-formatted blockquote {
+  border-inline-start: 3px solid var(--accent-color);
+  padding-inline-start: .75em;
+}
+.tile-formatted code {
+  font: .93em/1.45 ui-monospace, Consolas, monospace;
+  background: rgb(128 128 128 / 16%);
+  padding: .1em .2em;
+  border-radius: 4px;
+}
+.tile-formatted pre code {
+  display: block;
+  padding: .5em .7em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.tile-formatted table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.tile-formatted :is(th, td) { padding: .25em .6em; border: 1px solid rgb(128 128 128 / 55%); }

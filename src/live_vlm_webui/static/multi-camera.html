@@ -6,9 +6,13 @@
   <title>Multi-stream · Live VLM WebUI</title>
   <link rel="icon" type="image/svg+xml" href="/favicon/favicon.svg">
   <link rel="stylesheet" href="/webui.css">
-  <link rel="stylesheet" href="/multi-camera.css">
+  <link rel="stylesheet" href="/multi-camera.css?v=b3bef5309ae8">
   <script src="/webui.js" defer></script>
-  <script src="/multi-camera.js" defer></script>
+  <link rel="stylesheet" href="/tile-tools.css?v=090bfc9bb4ea">
+  <script src="/tile-markdown.min.js?v=c5021dd1e7b3" defer></script>
+  <script src="/tile-tools.js?v=c699023f42b1" defer></script>
+  <script src="/rtsp-probe.js?v=7a4c0c4f8cc9" defer></script>
+  <script src="/multi-camera.js?v=e1429da5b98c" defer></script>
 </head>
 <body class="multi-stream-page">
   <header class="header">
@@ -96,16 +100,13 @@
             <button id="source-rtsp" type="button" class="input-source-tab" role="tab" aria-selected="false" data-source="rtsp"><svg class="lucide" data-lucide="cast" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 16a6 6 0 0 1 6 6M2 12a10 10 0 0 1 10 10M2 8V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/><path d="M2 20h.01"/></svg> RTSP Stream</button>
           </div>
           <div class="form-group">
-            <label>Camera Selection</label>
-            <div class="camera-actions" id="webcam-source-actions">
-              <button id="enable-cameras" type="button" class="btn btn-secondary" title="Allow access to cameras on the computer running this browser">Browser cameras</button>
-              <button id="usb-cameras" type="button" class="btn btn-secondary" title="Select USB cameras plugged directly into the Jetson">Jetson USB cameras</button>
-            </div>
-            <div class="input-hint" id="camera-selection-hint">Select a source and device in each camera tile.</div>
-            <div class="input-hint usb-selection-hint" id="usb-selection-status" role="status" hidden></div>
+            <label id="camera-selection-label">Camera Selection</label>
+            <div id="camera-pickers" role="group" aria-labelledby="camera-selection-label"></div>
+            <button id="enable-cameras" type="button" class="btn btn-secondary" hidden>Allow camera access on this computer</button>
+            <div class="input-hint" id="camera-selection-hint" role="status">Choose a different camera for each feed.</div>
           </div>
           <div class="form-group camera-run-actions">
-            <button id="start" type="button" class="btn btn-primary"><svg class="lucide" data-lucide="play" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 3 14 9-14 9V3Z"/></svg> <span id="start-label">Open Cameras and<br>Start VLM Analysis</span></button>
+            <button id="start" type="button" class="btn btn-primary" disabled><svg class="lucide" data-lucide="play" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 3 14 9-14 9V3Z"/></svg> <span id="start-label">Open Cameras and<br>Start VLM Analysis</span></button>
             <button id="stop" type="button" class="btn btn-secondary" disabled><svg class="lucide" data-lucide="square" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/></svg> Stop</button>
           </div>
           <div class="form-group camera-runtime-settings"><label for="video-understanding">Video understanding</label><select id="video-understanding" aria-describedby="temporal-hint"><option value="single">Single frame</option><option value="temporal">Temporal video (recent frames)</option></select></div>
@@ -127,9 +128,41 @@
                 <option value="Provide a detailed description of the scene for a visually impaired person.">Accessibility</option>
                 <option value="Read and transcribe any text visible in the image.">OCR / Text Reading</option>
                 <option value="Answer with Yes or No only: Is there a person visible?">Yes/No Question</option>
+                <option data-min-tokens="256" value="You are a robot. Describe what you see, then give 5 navigation commands to get to a possible location of a bathroom. Format: 'linear_x=0.3, angular_z=0.0 # reason'. Keep linear_x between -0.5 and 0.5, angular_z between -1.0 and 1.0.">🤖 Robot Navigation (Simple)</option>
+                <option data-min-tokens="768" value="You are controlling a mobile robot with differential drive. Camera: 1.0m height, forward-facing. Generate ROS cmd_vel commands based on what you see to get to a possible location of a bathroom.
+
+CRITICAL CONSTRAINTS:
+- linear.x: MUST be between -0.5 and +0.5 m/s (violations will cause robot damage)
+- angular.z: MUST be between -1.0 and +1.0 rad/s
+- Commands must respond to actual obstacles/scene content
+
+OUTPUT FORMAT (20 commands for 2.0 seconds):
+T=0.0s: linear.x=0.20, angular.z=0.00 # [explain what you see and why this velocity]
+T=0.1s: linear.x=0.18, angular.z=-0.15 # [explain decision based on scene]
+... (continue for all 20 timesteps)
+
+STRATEGY SECTION:
+After commands, explain: obstacles detected, clearance margins, goal inference, safety considerations.">🤖 Robot Navigation (ROS)</option>
               </select></div>
             <div class="form-group"><label for="shared-prompt">Custom Prompt</label><textarea id="shared-prompt" rows="3" placeholder="Enter your custom prompt here..."></textarea></div>
             <div class="form-group"><label for="max-tokens">Max Tokens</label><input id="max-tokens" type="number" min="1" max="32768" step="1" value="32"><div class="input-hint">Lower for short answers (Yes/No: ~10), higher for detailed descriptions</div></div>
+            <div class="form-group">
+              <label for="thinking-mode">Thinking</label>
+              <select id="thinking-mode" aria-describedby="thinking-hint">
+                <option value="">Model default</option>
+                <option value="none" selected>Off</option>
+                <option value="low">On — Low</option>
+                <option value="medium">On — Medium</option>
+                <option value="high">On — High</option>
+              </select>
+              <div class="input-hint" id="thinking-hint">Applies to all cameras on Start. Effort levels depend on the model.</div>
+            </div>
+            <details class="advanced json-settings">
+              <summary>JSON debugging</summary>
+              <label><input type="checkbox" id="debug-request">Show request JSON</label>
+              <label><input type="checkbox" id="debug-response">Show response JSON</label>
+              <p class="input-hint">Inspect the latest exchange in each camera tile. Prompts and model answers may contain private information.</p>
+            </details>
           </div>
           <details class="advanced"><summary>Advanced settings</summary>
             <label class="feature-toggle" for="vlm-enabled">VLM inference <span><input id="vlm-enabled" type="checkbox" aria-label="Enable VLM inference" checked><span>On</span></span></label>
@@ -141,7 +174,7 @@
       <details class="panel inference-settings">
         <summary class="panel-header"><span class="panel-title"><span class="panel-icon"><svg class="lucide" data-lucide="layers" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8l10-5ZM2 12l10 5 10-5M2 16l10 5 10-5"/></svg></span>Segmentation</span><span class="panel-toggle" aria-hidden="true">▼</span></summary>
         <div class="panel-content">
-          <label class="feature-toggle" for="segmentation-enabled">Object masks <span><input id="segmentation-enabled" type="checkbox" aria-label="Enable segmentation" checked><span>On</span></span></label>
+          <label class="feature-toggle" for="segmentation-enabled">Object masks <span><input id="segmentation-enabled" type="checkbox" aria-label="Enable segmentation"><span>Off</span></span></label>
           <p id="segmentation-status" class="runtime-status" role="status">Checking model…</p>
           <details class="advanced"><summary>Mask settings</summary>
             <p class="hint">YOLOE-26 small · target 25 FPS</p>
@@ -173,13 +206,21 @@
           <button id="focus-stop" type="button" class="btn btn-secondary" hidden><svg class="lucide" data-lucide="square" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/></svg> Stop</button>
         </div>
       </div>
+      <div id="camera-startup" class="notice" role="alert" hidden>
+        Camera controls failed to load. <a href="/multi-camera">Reload multi-stream</a>
+      </div>
+      <script>
+        // Keep recovery independent of the grid script so a failed load is visible.
+        document.addEventListener("DOMContentLoaded", () => {
+          const grid = document.getElementById("camera-grid");
+          if (grid.children.length === Number(grid.dataset.count) &&
+              document.querySelectorAll(".camera-picker").length === grid.children.length) return;
+          document.getElementById("camera-startup").hidden = false;
+          document.getElementById("start").disabled = true;
+        }, { once: true });
+      </script>
       <div id="notice" class="notice" role="alert" hidden></div>
       <div id="camera-grid" class="camera-grid" data-count="2"></div>
-      <details id="demo-note" class="demo-note" hidden>
-        <summary>Video sources</summary>
-        <p id="demo-playback-note" class="hint"></p>
-        <p id="presentation-attribution" class="presentation-attribution hint"></p>
-      </details>
       <div class="result-card" id="systemStatsCard">
         <div class="result-header system-stats-header">
           <div class="result-title"><svg class="lucide" data-lucide="activity" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg> Local System Stats</div>
@@ -216,12 +257,20 @@
   <template id="camera-template">
     <article class="camera-card video-card">
       <div class="camera-heading panel-header"><h2 class="camera-title"></h2><span class="camera-state status-badge disconnected">Ready</span></div>
-      <div class="source-controls"><div><label class="source-label">Source</label><select class="source"><option value="webrtc">Browser camera</option><option value="usb">Jetson USB camera</option><option value="rtsp">RTSP stream</option><option value="demo">Recorded store video</option></select></div><div class="device-field"><label class="device-label">Camera device</label><select class="device"><option value="">Allow browser cameras to select a device</option></select></div><div class="usb-field" hidden><label class="usb-label">Jetson device</label><select class="usb-device"><option value="">Select a USB camera</option></select><div class="input-hint usb-selection-hint usb-device-hint" hidden></div></div><div class="rtsp-field" hidden><label class="rtsp-label">Stream URL</label><input class="rtsp-url" type="url" placeholder="rtsp://camera-address/stream" autocomplete="off" spellcheck="false"></div><div class="demo-field" hidden><label class="demo-label">Recorded clip</label><select class="demo"><option value="">Loading store clips…</option></select></div></div>
-      <div class="video-stage"><video autoplay playsinline muted></video><span class="recorded-label" hidden>Recorded · loop</span><span class="video-fps" hidden>Video — FPS</span><div class="video-placeholder"><svg viewBox="0 0 48 48" width="42" height="42" fill="none" aria-hidden="true"><rect x="5" y="13" width="27" height="24" rx="5" stroke="currentColor" stroke-width="2"/><path d="m32 21 10-6v20l-10-6" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>Waiting for camera</span></div><button class="play-video btn btn-secondary" type="button" hidden>Play stream</button></div>
+      <div class="rtsp-field" hidden>
+        <label class="rtsp-label">Stream URL</label>
+        <input class="rtsp-url" type="url" placeholder="rtsp://camera-address/stream" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="video-stage"><video autoplay playsinline muted></video><span class="video-fps" hidden>Video — FPS</span><div class="video-placeholder"><svg viewBox="0 0 48 48" width="42" height="42" fill="none" aria-hidden="true"><rect x="5" y="13" width="27" height="24" rx="5" stroke="currentColor" stroke-width="2"/><path d="m32 21 10-6v20l-10-6" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>Waiting for camera</span></div><button class="play-video btn btn-secondary" type="button" hidden>Play stream</button></div>
       <div class="camera-insights" tabindex="0" aria-label="Camera analysis and previous results">
         <div class="description-heading"><span class="insight-label vlm-insight-label">VLM Output</span><span class="vlm-metrics"></span></div>
-        <p class="camera-response">Waiting for result…</p>
+        <div class="camera-response">Waiting for result…</div>
         <div class="insight-footer"><span class="segmentation-metrics">YOLO — FPS</span><span class="temporal-progress" hidden></span><span class="analyzing-badge" hidden>Analyzing</span></div>
+        <details class="tile-json" hidden>
+          <summary>JSON debugging</summary>
+          <section class="request-json" hidden><h4>Request</h4><pre tabindex="0" aria-label="Request JSON"></pre></section>
+          <section class="response-json" hidden><h4>Response</h4><pre tabindex="0" aria-label="Response JSON"></pre></section>
+        </details>
         <details class="camera-details">
           <summary>Details</summary>
           <div class="observation-status"><span class="vlm-freshness" hidden></span><span class="temporal-context" hidden></span></div>

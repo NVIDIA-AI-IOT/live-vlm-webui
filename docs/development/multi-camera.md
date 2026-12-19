@@ -9,23 +9,35 @@ it does not replace them with an automatically detected local service.
 
 ## Using the WebUI
 
-Choose **2 cameras** or **4 cameras** in the toolbar above the streams.
-These options stay visible in Focus view; stop the streams before changing
-the count. The sidebar follows the original single-camera WebUI: **VLM API
-Configuration**, **Camera and App Control**, and **Prompt Editor**. API endpoint
-presets, model selection, prompt presets, and Max Tokens work across all cameras.
-Start/Stop, Video understanding, and Frame Processing Interval live in **Camera
-and App Control**. Optional YOLOE mask controls are in **Segmentation**.
-Each camera tile can use a browser camera, a Jetson USB camera, an RTSP stream, or an installed recorded
-sample, with its own prompt override and separate results. **Browser camera**
-uses cameras connected to the computer running the browser and requires browser
-permission. **Jetson USB camera** uses cameras connected to the server, including
-when viewing from a remote laptop. Select **2 cameras**, click **Jetson USB cameras**
-under **Camera and App Control**, then click **Open Cameras and Start VLM
-Analysis** to use two attached Jetson cameras. You can also
-choose **Jetson USB camera** and a device separately in each tile. Recorded samples
-are labeled as looping recordings; see the
-[retail demo guide](retail-demo.md) for setup and attribution.
+Choose **2 cameras** or **4 cameras** in the toolbar. Under **Camera and App
+Control → Webcam → Camera Selection**, choose a live input for each feed.
+You can mix all three input types in one grid.
+
+- **Browser webcams** appear by name. Use **Allow camera access on this
+  computer** if the browser needs permission. This includes virtual cameras
+  and webcams connected to the computer running the browser.
+- **Jetson USB** entries are cameras plugged directly into the server.
+  The camera list refreshes automatically every three seconds while streams are stopped.
+- **RTSP stream** opens a URL field in the corresponding tile. Enter the
+  camera address and click **Test Connection** to check that the server can
+  decode a frame. The **RTSP Stream** tab switches all feeds to RTSP.
+  **Webcam** restores the previous camera choices.
+
+Each webcam can fill one slot at a time. Choose **Select a camera** to
+release a device for another slot. Select the model in **VLM API Configuration**,
+adjust the shared prompt in **Prompt Editor** or override it in individual
+tiles, then click **Open Cameras and Start VLM Analysis**. Optional YOLOE
+mask controls are in **Segmentation**.
+
+**Thinking** defaults to **Off**. Choose **Model default** or an **On**
+effort level if your backend supports it. Turning thinking on raises
+**Max Tokens** to at least 512. The **Robot Navigation** presets generate
+text for review and do not send commands to a robot.
+
+**JSON debugging** lets you enable request and response previews separately
+before starting. Expand the matching panel in a tile to inspect its latest
+exchange. The previews omit media data and API keys. Prompts and responses
+can still contain private information.
 
 The settings sidebar remains visible by default. On desktop screens, four
 active cameras automatically use a compact 2×2 grid sized to the viewport.
@@ -41,11 +53,12 @@ settings. Each tile shows the latest VLM description, its full-result latency,
 and measured video and YOLO FPS. Expand **Details** for observation age,
 video context, timing breakdowns, and previous results. The sidebar keeps API
 configuration open by default, with advanced connection, extra generation
-options, and segmentation settings collapsed. The **Webcam** / **RTSP Stream**
-tabs set the source for all visible cameras; switching back to Webcam restores
-each camera’s previous browser or Jetson USB source.
-Recorded clips retain their on-video label; source and license links are under
-**Video sources** below the grid.
+options, and segmentation settings collapsed.
+
+Use **Mirror** to flip one preview without changing the frames sent for
+analysis. **Fullscreen** overlays the latest description on that feed.
+Toggle **Markdown** to switch between formatted and plain text. **Copy**
+copies the original response in either view.
 
 The original **Local System Stats** panel appears below the streams, showing
 live GPU utilization, VRAM usage, CPU utilization, and system RAM with history
@@ -55,7 +68,7 @@ whole, not individual models or a remote VLM server.
 
 **Video understanding** defaults to **Single frame**. Select **Temporal video (recent frames)** for an independent recent-video buffer per camera, using a
 2-, 4-, or 8-second window sampled at 2 FPS. Stop streams before changing this
-setting; the Store demo preserves it. The [temporal video guide](temporal-video.md)
+setting. The [temporal video guide](temporal-video.md)
 explains collection progress, native Edge-LLM video versus ordered-image
 transport, and measured response times. These controls also exist in
 single-camera mode.
@@ -155,20 +168,24 @@ camera slots is fixed for the lifetime of the session. Delete and recreate the s
 
 ## Jetson USB cameras
 
-`GET /api/usb-cameras` lists the server's attached USB capture devices. The
-multi-stream UI uses this list for **Jetson USB camera**, independently of the
-browser's own camera permission and device list. Two different physical cameras
-must be selected for a two-camera session. Use the returned `device_id` in a
-camera entry such as:
+`GET /api/usb-cameras` lists compatible USB capture devices on the server.
+Both **Single camera** and **Multi-stream** list these devices under
+**Webcam → Camera Selection** with a **Jetson USB** prefix. They work
+independently of browser camera permission. To list cameras on the computer
+running the browser, use **Allow camera access on this computer** if prompted.
+
+Single camera sends the returned `device_id` as `usb_device_id` with a
+receive-only video offer to `POST /offer`. Omit `rtsp_url` for a USB webcam.
+In a multi-stream session, set `usb_device_id` for each USB input.
 
 ```json
 {"camera_id": "camera-1", "source": "usb", "usb_device_id": "video0"}
 ```
 
-Only IDs in that catalog are accepted; arbitrary device paths are rejected.
-A USB camera belongs to one active multi-stream session at a time. **Stop**
-releases it for another session. Capture prefers an enumerated MJPEG mode up to
-640×480 at 30 FPS; cameras supporting only raw YUYV use a maximum of 15 FPS to
+Only IDs in that catalog are accepted. A USB camera belongs to one active
+session across both views. **Stop** releases it for another session.
+Capture prefers an enumerated MJPEG mode up to 640×480 at 30 FPS.
+Cameras supporting only raw YUYV use a maximum of 15 FPS to
 limit USB bandwidth. Both models receive the same captured originals through
 the existing frame-matched processing path.
 
@@ -181,11 +198,12 @@ privileged container or whole-`/dev` mount. `LIVE_VLM_USB_DEVICE_ROOT` selects t
 node directory; direct Python installations default to `/dev`. Discovery checks
 USB ancestry, capture capabilities, supported modes, and sysfs device identity.
 
-The same running container discovers cameras attached later, including after a
-zero-camera boot. Manual camera choices refresh while idle. Automatic USB/auto
-kiosks monitor arrivals/removals and recreate only their camera session; explicit
-Stop cancels this automation. Manual sessions stay under user control: after
-unplugging a camera, stop the session, reconnect/select devices, and start again.
+The running container discovers cameras attached later, including after a
+zero-camera boot. In an automatic kiosk, `--source auto` and `--source usb`
+wait for enough USB cameras to fill the selected layout. With `--cameras auto`,
+two or three cameras start two feeds and four or more start four. The kiosk
+recreates the camera session as devices change. **Stop** cancels automation.
+In a manual session, stop the streams before reconnecting or changing devices.
 
 Standalone runner deployments can install the same host support once with
 `bash scripts/prepare_usb_cameras.sh`. Without it, the runner retains its legacy
@@ -210,7 +228,9 @@ Replace a browser camera entry with an RTSP camera entry:
 }
 ```
 
-Browser and RTSP sources can share a session. RTSP ingestion and inference start
+To test a stream before creating a session, send a JSON object containing
+`rtsp_url` to `POST /api/multi-camera/rtsp/test`. A successful response
+confirms that the server decoded a frame. RTSP ingestion and inference start
 when the session is created; a preview connection is optional. If an RTSP source
 cannot be opened during creation, the request fails with HTTP `502`, and any
 resources opened for that new session are released.
@@ -223,7 +243,8 @@ its camera connections.
 
 Settings are resolved in this order: current server VLM defaults, session `vlm`
 settings, then camera `vlm` settings. Supported VLM fields are `model`, `api_base`,
-`api_key`, `prompt`, `max_tokens`, `backend`, `image_max_edge`, and `temperature`.
+`api_key`, `prompt`, `max_tokens`, `backend`, `image_max_edge`, `temperature`,
+`reasoning_effort`, `debug_request`, and `debug_response`.
 They are copied when a session is created; subsequent updates in single-camera mode do not change an
 existing multi-camera session. If the server has no configured VLM, provide a model in the
 session or each camera's VLM settings. `max_tokens` accepts integers from `1` to
@@ -231,6 +252,11 @@ session or each camera's VLM settings. `max_tokens` accepts integers from `1` to
 `reuse_context: false` and `cache_generated_tokens: false`. `image_max_edge`
 is `0` (retain input dimensions) or an integer from `128` to `2048`; resizing
 preserves aspect ratio. `temperature` is a finite number from `0` to `2`.
+
+Set `reasoning_effort` to `"none"`, `"low"`, `"medium"` or `"high"`. An
+empty string leaves the choice to the model. The boolean flags
+`debug_request` and `debug_response` default to `false`. Enabling either
+adds the corresponding preview to that camera's result events.
 
 The UI's **Fast actions** preset uses 32 tokens, a 512-pixel maximum edge,
 and temperature 0. **Detailed actions** uses 96 tokens, a 640-pixel maximum

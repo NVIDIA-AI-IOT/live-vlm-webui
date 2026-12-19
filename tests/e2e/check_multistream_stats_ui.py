@@ -11,7 +11,7 @@ import mimetypes
 from pathlib import Path
 from urllib.parse import urlparse
 
-from check_demo_launch_ui import MOCK_BROWSER, STATIC
+from check_demo_launch_ui import MOCK_BROWSER, STATIC, wait_for_pickers
 from playwright.async_api import async_playwright
 
 ORIGIN = "http://127.0.0.1:18768"
@@ -101,8 +101,6 @@ async def main():
                         ]
                     }
                 )
-            if path == "/api/demo/videos":
-                return await request.fulfill(json={"max_fps": 25, "videos": []})
             if path.startswith("/api/multi-camera/sessions"):
                 if request.request.method == "DELETE":
                     state["deleted"].append(path.rsplit("/", 1)[-1])
@@ -256,10 +254,7 @@ async def main():
         checks.append("unavailable hardware measurements show N/A without stale utilization bars")
 
         await page.locator("#four-cameras").click()
-        await page.locator("#usb-cameras").click()
-        await page.wait_for_function(
-            "document.querySelector('#notice').textContent.includes('Jetson USB cameras ready')"
-        )
+        await wait_for_pickers(page, ["usb:video0", "usb:video2", "usb:video4", "usb:video6"])
         await page.locator("#start").click()
         await connected()
         assert len(state["created"]) == 1 and len(state["created"][0]["cameras"]) == 4

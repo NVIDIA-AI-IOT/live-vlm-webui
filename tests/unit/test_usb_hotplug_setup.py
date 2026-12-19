@@ -30,7 +30,7 @@ def fake_host(tmp_path, monkeypatch):
     nodes = {}
     directory = {"st_uid": 0, "st_gid": 44}
     original_lstat, original_fstat = os.lstat, os.fstat
-    original_chmod, original_replace, original_unlink = os.chmod, os.replace, os.unlink
+    original_chmod, original_replace, original_unlink = os.chmod, os.replace, Path.unlink
 
     def metadata(mode, number=0, uid=0, gid=44):
         return SimpleNamespace(st_mode=mode, st_rdev=number, st_uid=uid, st_gid=gid, st_nlink=1)
@@ -86,7 +86,9 @@ def fake_host(tmp_path, monkeypatch):
     monkeypatch.setattr(helper.os, "chown", chown)
     monkeypatch.setattr(helper.os, "chmod", chmod)
     monkeypatch.setattr(helper.os, "replace", replace)
-    monkeypatch.setattr(helper.os, "unlink", unlink)
+    # Python 3.10 caches os.unlink inside pathlib. Patch the method used by
+    # the helper so removing a fake device also removes its fake metadata.
+    monkeypatch.setattr(Path, "unlink", unlink)
     monkeypatch.setattr(helper.grp, "getgrnam", lambda name: SimpleNamespace(gr_gid=44))
 
     def camera(name="video0", minor=7, usb=True):
@@ -310,15 +312,18 @@ def test_install_file_is_idempotent_and_rejects_symlink(tmp_path):
     target = tmp_path / "installed.py"
     source.write_text("print('hello')\n")
     env = os.environ | {"PATH": f"{commands}:{os.environ['PATH']}"}
-    body = prefix + f'\ninstall_file "{source}" "{target}" 755\n'
+    # Use a script file like the real installer. Bash 5.3 leaves BASH_SOURCE[0]
+    # unset with bash -c, so the installer's strict mode would abort the test.
+    probe = tmp_path / "install-probe.sh"
+    probe.write_text(prefix + f'\ninstall_file "{source}" "{target}" 755\n')
     for _ in range(2):
-        subprocess.run(["bash", "-c", body], env=env, check=True, capture_output=True, timeout=5)
+        subprocess.run(["bash", str(probe)], env=env, check=True, capture_output=True, timeout=5)
     assert target.read_text() == source.read_text()
     assert log.read_text().splitlines() == ["install"]
     target.unlink()
     target.symlink_to(source)
     result = subprocess.run(
-        ["bash", "-c", body], env=env, capture_output=True, text=True, timeout=5, check=False
+        ["bash", str(probe)], env=env, capture_output=True, text=True, timeout=5, check=False
     )
     assert result.returncode != 0
     assert "Refusing linked destination" in result.stderr

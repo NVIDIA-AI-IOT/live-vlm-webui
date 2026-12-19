@@ -4,40 +4,18 @@ This guide explains how to run **real end-to-end workflow tests** that use actua
 
 ## ⚠️ Automated vs Manual Testing
 
-### Automated Testing (CI/Headless) ✅ **WORKS WITH REAL VIDEO!**
+### Automated testing with a local browser
 
-**Solution: Chrome Fake Device with .y4m Video File**
-
-These tests use Chrome's `--use-file-for-fake-video-capture` to provide **real video content** in automated tests:
+Chrome supplies a synthetic camera by default. You can also provide a local
+Y4M file for repeatable tests with your own scene. The test never downloads
+camera footage. Playwright writes test recordings to `test-results/videos/`.
 
 ```bash
-# Default: Automated test with fake video device (Y4M file)
 pytest tests/e2e/test_real_workflow.py -v -s
 
-# Optional: Test with REAL camera (/dev/video0 or OBS Virtual Camera)
-USE_REAL_CAMERA=1 pytest tests/e2e/test_real_workflow.py -v -s
+# Optional local input
+TEST_VIDEO_PATH=/path/to/scene.y4m pytest tests/e2e/test_real_workflow.py -v -s
 ```
-
-**Test video storage:**
-- Source files: `tests/e2e/.test-data/` (persistent, ~1.1 GB)
-- Recordings: `test-results/videos/` (cleaned by Playwright)
-
-**What WORKS in automated mode:**
-- ✅ **Real video content** from Big Buck Bunny test file
-- ✅ **Actual VLM inference** with meaningful scene descriptions
-- ✅ **Full workflow validation** (video → processing → VLM → display)
-- ✅ Server responds correctly
-- ✅ Page loads without errors
-- ✅ UI buttons render and are clickable
-- ✅ WebSocket connection establishes
-- ✅ No JavaScript crashes or console errors
-- ✅ Video recordings show actual content
-
-**Requirements:**
-1. Test video converted to `.y4m` format (uncompressed, ~1GB for 30s)
-2. See "Setup" section below for conversion commands
-
-**Use for:** CI pipelines, automated regression testing, smoke tests
 
 ### Manual Testing (Real Desktop) 🖥️
 
@@ -87,16 +65,6 @@ When testing manually on a real desktop:
 
 ## Quick Setup
 
-**Create test video file (.y4m format):**
-
-```bash
-# 1. Download Big Buck Bunny test video (Creative Commons)
-wget http://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4 -O test-video.mp4
-
-# 2. Convert to .y4m format (first 30 seconds, ~1GB uncompressed)
-ffmpeg -i test-video.mp4 -t 30 -pix_fmt yuv420p test-video.y4m
-```
-
 **Run tests:**
 
 ```bash
@@ -136,73 +104,12 @@ ollama pull gemma3:4b
 ollama pull llama3.2-vision:11b
 ```
 
-### 3. **Video Input Source**
+### 3. Video input
 
-Choose ONE of these options:
-
-#### Option A: Test Video + FFmpeg Virtual Camera (Best for Automated Testing) ⭐
-
-Use a Creative Commons test video with FFmpeg loopback device:
-
-```bash
-# 1. Download test video (Big Buck Bunny, Creative Commons)
-
-# Recommended: 720p HD from Google (~158MB, 9:56 duration, has captions) ⭐
-wget http://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4 -O test-video.mp4
-
-# Or with curl:
-curl -o test-video.mp4 http://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4
-
-# 2. Create virtual video device (Linux only)
-sudo modprobe v4l2loopback
-
-# 3. Feed the video into the virtual device (loops continuously)
-ffmpeg -re -stream_loop -1 -i test-video.mp4 -f v4l2 /dev/video0
-```
-
-**Benefits:**
-- ✅ **HD 720p resolution** - Clear enough for VLM text recognition
-- ✅ **Has captions** at 00:21-00:25 for VLM to read
-- ✅ Reproducible (same video every time)
-- ✅ Creative Commons licensed (Blender Foundation)
-- ✅ Reliable source (Google Cloud Storage)
-- ✅ Works for CI/automated testing
-- ✅ Video loops continuously
-
-**Alternative test video options:**
-```bash
-# Shorter clip (~10 seconds, 720p) - For quick tests
-wget https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/720/Big_Buck_Bunny_720_10s_1MB.mp4 -O test-video.mp4
-
-# 1080p HD from Blender (~263MB ZIP, need to extract)
-wget https://download.blender.org/demo/movies/BBB/bbb_sunflower_1080p_30fps_normal.mp4.zip
-unzip bbb_sunflower_1080p_30fps_normal.mp4.zip
-mv bbb_sunflower_1080p_30fps_normal.mp4 test-video.mp4
-rm bbb_sunflower_1080p_30fps_normal.mp4.zip
-
-# 4K Ultra HD from Blender (~900MB ZIP, need to extract)
-wget https://download.blender.org/demo/movies/BBB/bbb_sunflower_2160p_30fps_normal.mp4.zip
-unzip bbb_sunflower_2160p_30fps_normal.mp4.zip
-mv bbb_sunflower_2160p_30fps_normal.mp4 test-video.mp4
-rm bbb_sunflower_2160p_30fps_normal.mp4.zip
-
-# Sample from test-videos.co.uk (various sizes available)
-# 360p Small (~2.5MB): https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_1MB.mp4
-# 720p Medium (~5MB): https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/720/Big_Buck_Bunny_720_10s_5MB.mp4
-```
-
-#### Option B: OBS Virtual Camera (Best for Realistic/Manual Testing)
-1. Install OBS Studio
-2. Set up a scene (screen capture, video file, etc.)
-3. Start Virtual Camera in OBS
-4. The system will have `/dev/video0` (Linux) or virtual camera device
-
-#### Option C: Chrome with Fake Device (Simplest for Quick Tests)
-Playwright can use Chrome's built-in fake video:
-```bash
-# No setup needed - Chrome provides synthetic video
-# Tests will automatically use Chrome's fake media stream
-```
+The default synthetic input requires no extra setup. To use a physical
+camera or OBS Virtual Camera, set `USE_REAL_CAMERA=1` only when you intend
+to send video from that device to the configured model. This setting
+takes precedence over `TEST_VIDEO_PATH`.
 
 ## Running The Tests
 

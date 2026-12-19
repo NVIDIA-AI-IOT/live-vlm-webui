@@ -177,7 +177,7 @@ def test_half_workarea_accounts_for_panel_and_window_decorations():
     assert geometry(desktops, [1, 1, 37, 1]) == (72, 30, 922, 1132)
 
 
-@pytest.mark.parametrize("source,count", [("auto", "auto"), ("usb", "2"), ("store", "4")])
+@pytest.mark.parametrize("source,count", [("auto", "auto"), ("usb", "2"), ("usb", "4")])
 def test_multi_stream_browser_waits_for_masks_and_uses_kiosk_preset(
     kiosk_account, tmp_path, source, count
 ):
@@ -221,7 +221,9 @@ def test_multi_stream_browser_waits_for_masks_and_uses_kiosk_preset(
     assert "--no-sandbox" not in args
 
 
-@pytest.mark.parametrize("setting", ["KIOSK_MODE=bad", "KIOSK_CAMERAS=3", "KIOSK_SOURCE=rtsp"])
+@pytest.mark.parametrize(
+    "setting", ["KIOSK_MODE=bad", "KIOSK_CAMERAS=3", "KIOSK_SOURCE=rtsp", "KIOSK_SOURCE=store"]
+)
 def test_invalid_multistream_preset_starts_no_browser(kiosk_account, setting):
     home, bin_dir, _, env = kiosk_account
     config_dir = home / ".config/live-vlm-webui"

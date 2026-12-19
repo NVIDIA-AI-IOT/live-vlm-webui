@@ -38,17 +38,29 @@ Stream your webcam to any VLM and get live AI-powered analysis - perfect for tes
 
 ## This fork: multi-stream demo on Jetson Thor
 
-On Jetson AGX Thor T5000 (L4T 39.2.1), run the upstream kiosk installer:
+In **Single camera** or **Multi-stream**, open **Webcam → Camera Selection**.
+Choose a webcam by name on this computer or select **Jetson USB** followed
+by the name of a webcam plugged into the Jetson. Only cameras on this
+computer need browser camera permission. Stop a camera before using it
+in the other view.
+
+In **Multi-stream**, choose **2 cameras** or **4 cameras** and select a live
+input for each feed. You can mix laptop webcams, Jetson USB cameras and RTSP streams.
+See the [multi-stream guide](docs/development/multi-camera.md) for camera
+setup, prompt controls and per-camera results.
+
+For an automatic kiosk on Jetson AGX Thor T5000 (L4T 39.2.1), run the installer.
 
 ```bash
 ./scripts/kiosk/install_kiosk.sh --multi-stream
 ```
 
-It prepares dependencies, models, engines, and store clips, installs the user
-services, and opens the multi-stream WebUI in Chromium. Two or three detected
-USB cameras select two streams; four or more select four. With fewer than two,
-it selects four store videos. The dedicated kiosk profile starts real cameras
-automatically using localhost HTTP, without a certificate or permission prompt.
+The installer prepares dependencies, models and engines, installs the user
+services, and opens the multi-stream WebUI in Chromium. By default, the kiosk
+waits for at least two USB cameras on the Jetson. It opens two streams when
+two or three cameras are available and four streams when four or more are
+available. The Jetson captures video directly, so the browser needs no camera
+permission.
 
 First-time setup needs internet access and at least **100 GB free storage** for
 public-model conversion. It reuses local Cosmos weights or an accessible
@@ -535,7 +547,7 @@ Includes:
 - 🎥 **Multi-source video input**
   - WebRTC webcam streaming (stable)
   - 🧪 RTSP IP camera support (Beta - tested with Reolink RLC-811A)
-- 🎥 **Multi-stream mode (this fork)** - Select **Multi-stream** in the header for two or four browser cameras, RTSP streams, or recorded samples, with independent prompts/results and optional segmentation on the same source frames. [Setup and API guide](./docs/development/multi-camera.md)
+- 🎥 **Multi-stream mode (this fork)** - Mix two or four live browser, Jetson USB or RTSP feeds. Each camera has its own prompt, results and fullscreen overlay. [Setup and API guide](./docs/development/multi-camera.md)
 - 🎞️ **Temporal video understanding (this fork)** - Optionally analyze recent 2-, 4-, or 8-second windows independently per camera; single-frame analysis remains the default. [Feature and validation guide](./docs/development/temporal-video.md)
 - 🔌 **OpenAI-compatible API** - Works with vLLM, SGLang, Ollama, TGI, or any vision API
 - 📝 **Interactive prompt editor** - 10+ preset prompts + custom prompts

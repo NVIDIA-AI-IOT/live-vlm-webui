@@ -6,11 +6,10 @@ From a checkout containing this feature, run as the desktop user:
 ./scripts/kiosk/install_kiosk.sh --multi-stream
 ```
 
-The installer prepares the host tools and browser, models, runtime libraries,
-segmentation engine, and all four store clips. It then configures the upstream
-kiosk helpers, enables the user services, and opens the multi-stream UI in the
-current graphical session. If run over SSH, the browser opens at the next
-desktop login. No separate model or browser launch command is needed.
+The installer prepares host tools, a browser, models, runtime libraries and
+the segmentation engine. It configures the kiosk helpers, enables the user
+services and opens the multi-stream UI in the current graphical session.
+Over SSH, the browser opens at the next desktop login.
 
 The browser selects inputs automatically:
 
@@ -18,27 +17,23 @@ The browser selects inputs automatically:
 | --- | --- |
 | Two or three | Two USB streams. |
 | Four or more | Four USB streams. |
-| Zero or one | Four recorded store streams. |
+| Zero or one | Waits for a second USB camera. |
 
-The automatic kiosk captures USB cameras directly on the Thor. The kiosk
-browser runs **on the Thor**. The normal multi-stream UI also offers
-**Jetson USB camera** for access to attached cameras from a remote browser:
-choose **2 cameras**, click **Jetson USB cameras** in
-**Camera and App Control**, then **Open Cameras and Start VLM Analysis**. **Browser camera** always refers to the computer running the
-browser. By default, the kiosk opens `http://localhost:8090/multi-camera`, binds
+The kiosk captures USB cameras directly on the Thor. To select them from a
+remote browser, open **Webcam** in **Camera and App Control**. The **Jetson USB**
+row shows how many cameras the server detects. Select a **Jetson USB** entry
+by name for each feed under **Camera Selection** and click **Open Cameras and
+Start VLM Analysis**. Webcams attached to the browser computer appear under
+their own names in the same dropdowns.
+
+By default, the kiosk opens `http://localhost:8090/multi-camera`, binds
 the WebUI to loopback, and avoids self-signed certificate prompts. Optional LAN
 access is described below; ordinary remote WebUI deployments use HTTPS.
 
-Each USB stream needs a distinct physical camera. If the Thor detects fewer
-cameras than the selected layout needs, the unassigned tile shows a waiting
-message and Start remains disabled. The list updates automatically when another
-camera appears. A camera already selected in one USB tile cannot be selected in
-another. If a connected camera never appears, check its USB cable, port, or hub.
-
-**Branch availability:** use a checkout containing `feat/multi-stream`. Locally
-committed changes are unavailable from a fresh clone of
-[the fork](https://github.com/adsahu-nv/live-vlm-webui) until the branch is pushed.
-No commit or push is part of setup.
+Each USB feed needs a distinct camera. The automatic kiosk waits until it can
+fill the selected layout. In manual mode, the **Camera Selection** lists refresh
+automatically while streams are stopped. If a camera never appears, check
+its cable, port and supported formats in the [multi-camera guide](../development/multi-camera.md).
 
 ## Requirements
 
@@ -71,18 +66,16 @@ USB cameras can be connected before or after the service starts, including
 a boot with no cameras attached. The installer creates a small host udev helper
 and a persistent camera-only device directory; the container sees additions
 and removals without restarting the WebUI, Cosmos, or segmentation runtime.
-The camera list refreshes automatically. An automatic USB kiosk waits for enough
-cameras; an automatic source kiosk switches from store clips to live USB cameras
-when enough are connected. Removing/reconnecting cameras replaces only that
-kiosk camera session. Selecting **Stop** disables automatic restarts for that page.
+The camera list refreshes automatically. The kiosk waits for enough cameras
+and updates the camera session when a device is disconnected or reconnected.
+Selecting **Stop** disables automatic restarts for that page.
 Append options to the same installer command:
 
 | Option | Behavior |
 | --- | --- |
-| `--source auto` | Select USB cameras when at least two are available; otherwise use store clips. Default. |
+| `--source auto` | Wait for enough USB cameras and start automatically. Default. |
 | `--source usb` | Require USB cameras. |
-| `--source store` | Use recorded store clips. |
-| `--cameras auto` | Choose two or four USB cameras, or four store streams. Default. |
+| `--cameras auto` | Choose two or four USB cameras. Default. |
 | `--cameras 2` or `--cameras 4` | Keep the requested stream count. USB mode requires that many distinct cameras. |
 | `--config /path/to/settings.json` | Use a separate Thor configuration. |
 | `--no-start` | Prepare and install without enabling or starting services now. |
@@ -116,8 +109,8 @@ network. The default `kiosk_lan_access: false` keeps the kiosk on localhost.
 Asset preparation uses the repository's `thor_demo.py kiosk-prepare` helper
 internally. Existing validated files are reused. It prepares YOLOE weights and
 its text encoder, the pinned TensorRT/CUDA runtime, a retail segmentation engine
-built on this Thor, the Cosmos Edge-LLM runtime, and all four recorded store clips,
-even when USB mode is selected. Cosmos serving engines compile on its first start.
+built on this Thor and the Cosmos Edge-LLM runtime. Cosmos serving engines
+compile on first start.
 
 An installed complete Cosmos checkpoint is checked locally. Otherwise, setup
 tries the ready-made INT4 checkpoint using existing account access. If that
@@ -189,14 +182,20 @@ public-model conversion from scratch and four physical USB cameras, including
 their unattended boot, remain unverified.
 
 On the destination, verify live video, mask alignment, independent descriptions,
-**Stop**, and recovery after a service restart. After stopping browser streams,
-an optional recorded-stream check is:
+**Stop**, and recovery after a service restart. The default readiness check
+does not access webcams.
 
 ```bash
-python3 scripts/check_thor_demo.py --url http://localhost:8090 --cameras 4 --temporal
+python3 scripts/check_thor_demo.py --url http://localhost:8090
 ```
 
-Use `--cameras 2` for two streams. The check creates and deletes its own temporary
-session. Successful installation and 25 FPS source video do not guarantee 25
-processed frames per second or one-second VLM latency. See
-[the measured performance and its scope](../development/realtime-demo.md).
+For an optional inference check, stop the browser streams first. The following
+command opens the first four detected USB cameras and sends frames to the
+configured VLM. Use `--usb-cameras 2` for two cameras. The check removes its
+temporary session when finished.
+
+```bash
+python3 scripts/check_thor_demo.py --url http://localhost:8090 --usb-cameras 4 --temporal
+```
+
+See [the measured performance and its scope](../development/realtime-demo.md).

@@ -11,6 +11,5 @@
   "kiosk_lan_access": false,
   "ui_port": 8090,
   "cosmos_port": 8012,
-  "segmentation_image": "live-vlm-webui:segmentation-thor",
-  "demo_max_size": "640x360"
+  "segmentation_image": "live-vlm-webui:segmentation-thor"
 }

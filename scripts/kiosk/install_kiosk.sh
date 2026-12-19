@@ -25,7 +25,7 @@ while (($#)); do
             feature_options=true
             shift ;;
         --help|-h)
-            echo 'Usage: scripts/kiosk/install_kiosk.sh [--multi-stream [--source auto|usb|store] [--cameras auto|2|4] [--config PATH] [--no-start]]'
+            echo 'Usage: scripts/kiosk/install_kiosk.sh [--multi-stream [--source auto|usb] [--cameras auto|2|4] [--config PATH] [--no-start]]'
             echo 'No options: install the upstream single-camera kiosk helpers for manual configuration.'
             echo '--multi-stream: prepare Thor models/software, configure the kiosk, and enable its services.'
             echo '--no-start: prepare and install only; do not enable or start services.'
@@ -42,7 +42,7 @@ if ! $multi_stream && $feature_options; then
     echo 'Camera/setup options require --multi-stream.' >&2
     exit 2
 fi
-case "$source_mode" in auto|usb|store) ;; *) echo 'Choose --source auto, usb, or store.' >&2; exit 2 ;; esac
+case "$source_mode" in auto|usb) ;; *) echo 'Choose --source auto or usb.' >&2; exit 2 ;; esac
 case "$cameras" in auto|2|4) ;; *) echo 'Choose --cameras auto, 2, or 4.' >&2; exit 2 ;; esac
 
 config_dir="$HOME/.config/live-vlm-webui"
