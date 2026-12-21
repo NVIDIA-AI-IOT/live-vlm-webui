@@ -530,6 +530,19 @@ class NVMLMonitor(GPUMonitor):
                 logger.error(f"Error during NVML cleanup: {e}")
 
 
+def _is_jtop_healthy(jtop_instance) -> bool:
+    """Return False when a jtop instance has stopped or is no longer reachable."""
+    if jtop_instance is None:
+        return False
+    ok_method = getattr(jtop_instance, "ok", None)
+    if callable(ok_method):
+        try:
+            return bool(ok_method())
+        except Exception:
+            return False
+    return True
+
+
 class JetsonThorMonitor(GPUMonitor):
     """Jetson Thor GPU monitoring using jtop (jetson_stats) with fallback to nvhost_podgov"""
 
@@ -539,6 +552,24 @@ class JetsonThorMonitor(GPUMonitor):
         self.available = False
         self.use_jtop = False
         self.jtop_instance = None
+
+        # Always initialize Thor-specific fallback paths (JetPack 7 / L4T r38.2)
+        # so runtime fallback works if jtop crashes after startup.
+        self.gpu_base_path = (
+            "/sys/devices/platform/bus@0/d0b0000000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0"
+        )
+        self.gpc_load_target = (
+            f"{self.gpu_base_path}/gpu-gpc-0/devfreq/gpu-gpc-0/nvhost_podgov/load_target"
+        )
+        self.gpc_load_max = (
+            f"{self.gpu_base_path}/gpu-gpc-0/devfreq/gpu-gpc-0/nvhost_podgov/load_max"
+        )
+        self.nvd_load_target = (
+            f"{self.gpu_base_path}/gpu-nvd-0/devfreq/gpu-nvd-0/nvhost_podgov/load_target"
+        )
+        self.nvd_load_max = (
+            f"{self.gpu_base_path}/gpu-nvd-0/devfreq/gpu-nvd-0/nvhost_podgov/load_max"
+        )
 
         # Try jtop first (best support for Thor - GPU, VRAM, temp, power)
         try:
@@ -555,26 +586,10 @@ class JetsonThorMonitor(GPUMonitor):
             )
         except Exception as e:
             logger.warning(f"jtop initialization failed: {e}")
+            self._close_jtop()
 
         # Fallback to nvhost_podgov if jtop not available
         if not self.use_jtop:
-            # Thor-specific paths (JetPack 7 / L4T r38.2)
-            self.gpu_base_path = (
-                "/sys/devices/platform/bus@0/d0b0000000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0"
-            )
-            self.gpc_load_target = (
-                f"{self.gpu_base_path}/gpu-gpc-0/devfreq/gpu-gpc-0/nvhost_podgov/load_target"
-            )
-            self.gpc_load_max = (
-                f"{self.gpu_base_path}/gpu-gpc-0/devfreq/gpu-gpc-0/nvhost_podgov/load_max"
-            )
-            self.nvd_load_target = (
-                f"{self.gpu_base_path}/gpu-nvd-0/devfreq/gpu-nvd-0/nvhost_podgov/load_target"
-            )
-            self.nvd_load_max = (
-                f"{self.gpu_base_path}/gpu-nvd-0/devfreq/gpu-nvd-0/nvhost_podgov/load_max"
-            )
-
             # Check if monitoring is available
             try:
                 with open(self.gpc_load_target, "r") as f:
@@ -589,6 +604,18 @@ class JetsonThorMonitor(GPUMonitor):
             except (FileNotFoundError, PermissionError) as e:
                 logger.warning(f"Jetson Thor nvhost_podgov not accessible: {e}")
                 self.available = False
+
+    def _close_jtop(self):
+        """Safely close and detach the jtop instance."""
+        self.use_jtop = False
+        instance = self.jtop_instance
+        self.jtop_instance = None
+        if instance is not None:
+            try:
+                instance.close()
+                logger.info("jtop closed successfully")
+            except Exception as e:
+                logger.error(f"Error closing jtop: {e}")
 
     def get_stats(self) -> Dict:
         """Get current GPU stats for Jetson Thor"""
@@ -608,11 +635,20 @@ class JetsonThorMonitor(GPUMonitor):
         # Use jtop if available (full stats)
         if self.use_jtop and self.jtop_instance:
             try:
+                if not _is_jtop_healthy(self.jtop_instance):
+                    raise RuntimeError("jtop is no longer running")
+
+                raw_stats = self.jtop_instance.stats
+                if not isinstance(raw_stats, dict):
+                    raise RuntimeError("jtop stats unavailable")
+
                 # Get stats from jtop
-                gpu_percent = self.jtop_instance.stats.get("GPU", 0)
+                gpu_percent = raw_stats.get("GPU", 0)
 
                 # Get memory stats (jtop uses shared memory on Jetson)
                 memory = self.jtop_instance.memory
+                if not isinstance(memory, dict):
+                    raise RuntimeError("jtop memory unavailable")
                 # Thor uses unified memory, RAM is shared with GPU
                 # jtop returns memory in KB, convert to GB (divide by 1024^2)
                 vram_used_gb = memory.get("RAM", {}).get("used", 0) / (1024 * 1024)
@@ -705,8 +741,8 @@ class JetsonThorMonitor(GPUMonitor):
 
             except Exception as e:
                 logger.error(f"Error reading jtop stats: {e}")
-                logger.warning("Falling back to nvhost_podgov")
-                self.use_jtop = False  # Disable jtop, try fallback
+                logger.warning("Closing jtop and falling back to nvhost_podgov")
+                self._close_jtop()
 
         # Fallback to nvhost_podgov (GPU util only, no VRAM)
         try:
@@ -765,12 +801,7 @@ class JetsonThorMonitor(GPUMonitor):
 
     def cleanup(self):
         """Cleanup resources"""
-        if self.use_jtop and self.jtop_instance:
-            try:
-                self.jtop_instance.close()
-                logger.info("jtop closed successfully")
-            except Exception as e:
-                logger.error(f"Error closing jtop: {e}")
+        self._close_jtop()
 
 
 class AppleSiliconMonitor(GPUMonitor):
@@ -1100,6 +1131,50 @@ class JetsonOrinMonitor(GPUMonitor):
             )
         except Exception as e:
             logger.warning(f"jtop initialization failed: {e}")
+            self._close_jtop()
+
+    def _close_jtop(self):
+        """Safely close and detach the jtop instance."""
+        self.use_jtop = False
+        instance = self.jtop_instance
+        self.jtop_instance = None
+        if instance is not None:
+            try:
+                instance.close()
+                logger.info("jtop closed successfully")
+            except Exception as e:
+                logger.warning(f"Error closing jtop: {e}")
+
+    def _get_nvidia_smi_fallback(self) -> tuple[float, float, float, float]:
+        """Try nvidia-smi as fallback when jtop is unavailable."""
+        gpu_percent = 0.0
+        vram_used_gb = 0.0
+        vram_total_gb = 0.0
+        try:
+            import subprocess
+
+            nvidia_smi_output = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=utilization.gpu,memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+            ).strip()
+            if nvidia_smi_output and not nvidia_smi_output.startswith("NVIDIA-SMI"):
+                parts = nvidia_smi_output.split(", ")
+                if len(parts) >= 3:
+                    gpu_percent = float(parts[0]) if parts[0] != "[N/A]" else 0.0
+                    vram_used_mb = float(parts[1]) if parts[1] != "[N/A]" else 0.0
+                    vram_total_mb = float(parts[2]) if parts[2] != "[N/A]" else 0.0
+                    vram_used_gb = vram_used_mb / 1024
+                    vram_total_gb = vram_total_mb / 1024
+        except Exception:
+            pass
+        vram_percent = (vram_used_gb / vram_total_gb * 100) if vram_total_gb > 0 else 0.0
+        return gpu_percent, vram_used_gb, vram_total_gb, vram_percent
 
     def get_stats(self) -> Dict:
         """Get current GPU stats for Jetson Orin"""
@@ -1119,6 +1194,9 @@ class JetsonOrinMonitor(GPUMonitor):
         # Use jtop for stats
         if self.use_jtop and self.jtop_instance:
             try:
+                if not _is_jtop_healthy(self.jtop_instance):
+                    raise RuntimeError("jtop is no longer running")
+
                 # Check if jtop is actually connected and has data
                 if not hasattr(self.jtop_instance, "stats") or self.jtop_instance.stats is None:
                     logger.warning("jtop stats not available - jtop may not be connected properly")
@@ -1331,36 +1409,14 @@ class JetsonOrinMonitor(GPUMonitor):
                 }
             except Exception as e:
                 logger.error(f"Error getting jtop stats: {e}")
-                # Try nvidia-smi as fallback when jtop completely fails
-                gpu_percent_fallback = 0
-                vram_used_gb_fallback = 0
-                vram_total_gb_fallback = 0
-                try:
-                    import subprocess
-
-                    nvidia_smi_output = subprocess.check_output(
-                        [
-                            "nvidia-smi",
-                            "--query-gpu=utilization.gpu,memory.used,memory.total",
-                            "--format=csv,noheader,nounits",
-                        ],
-                        stderr=subprocess.DEVNULL,
-                        text=True,
-                        timeout=2,
-                    ).strip()
-                    if nvidia_smi_output:
-                        parts = nvidia_smi_output.split(", ")
-                        if len(parts) >= 3:
-                            gpu_percent_fallback = float(parts[0]) if parts[0] != "[N/A]" else 0
-                            vram_used_mb = float(parts[1]) if parts[1] != "[N/A]" else 0
-                            vram_total_mb = float(parts[2]) if parts[2] != "[N/A]" else 0
-                            vram_used_gb_fallback = vram_used_mb / 1024
-                            vram_total_gb_fallback = vram_total_mb / 1024
-                            logger.info(
-                                f"Using nvidia-smi fallback after jtop error: GPU={gpu_percent_fallback}%, VRAM={vram_used_gb_fallback:.2f}/{vram_total_gb_fallback:.2f}GB"
-                            )
-                except Exception:
-                    pass
+                logger.warning("Closing jtop and falling back to nvidia-smi")
+                self._close_jtop()
+                (
+                    gpu_percent_fallback,
+                    vram_used_gb_fallback,
+                    vram_total_gb_fallback,
+                    vram_percent_fallback,
+                ) = self._get_nvidia_smi_fallback()
 
                 return {
                     "platform": "Jetson Orin (jtop error)",
@@ -1368,35 +1424,34 @@ class JetsonOrinMonitor(GPUMonitor):
                     "gpu_percent": gpu_percent_fallback,
                     "vram_used_gb": round(vram_used_gb_fallback, 2),
                     "vram_total_gb": round(vram_total_gb_fallback, 2),
-                    "vram_percent": round(
-                        (
-                            (vram_used_gb_fallback / vram_total_gb_fallback * 100)
-                            if vram_total_gb_fallback > 0
-                            else 0
-                        ),
-                        1,
-                    ),
+                    "vram_percent": round(vram_percent_fallback, 1),
                     **system_stats,
                 }
 
+        (
+            gpu_percent_fallback,
+            vram_used_gb_fallback,
+            vram_total_gb_fallback,
+            vram_percent_fallback,
+        ) = self._get_nvidia_smi_fallback()
+        has_fallback_stats = gpu_percent_fallback > 0 or vram_total_gb_fallback > 0
         return {
-            "platform": "Jetson Orin (no stats)",
+            "platform": (
+                "Jetson Orin (nvidia-smi fallback)"
+                if has_fallback_stats
+                else "Jetson Orin (no stats)"
+            ),
             "gpu_name": self.gpu_name,
-            "gpu_percent": 0,
-            "vram_used_gb": 0,
-            "vram_total_gb": 0,
-            "vram_percent": 0,
+            "gpu_percent": gpu_percent_fallback,
+            "vram_used_gb": round(vram_used_gb_fallback, 2),
+            "vram_total_gb": round(vram_total_gb_fallback, 2),
+            "vram_percent": round(vram_percent_fallback, 1),
             **system_stats,
         }
 
     def cleanup(self):
         """Cleanup resources"""
-        if self.use_jtop and self.jtop_instance:
-            try:
-                self.jtop_instance.close()
-                logger.info("jtop closed successfully")
-            except Exception as e:
-                logger.warning(f"Error closing jtop: {e}")
+        self._close_jtop()
 
 
 def create_monitor(platform: Optional[str] = None) -> GPUMonitor:
