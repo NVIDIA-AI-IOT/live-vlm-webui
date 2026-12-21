@@ -549,6 +549,9 @@ def broadcast_gpu_stats(stats: dict):
     websockets.difference_update(dead_websockets)
 
 
+GPU_STATS_TIMEOUT_SECONDS = 5.0
+
+
 async def gpu_monitor_loop():
     """Background task to periodically collect and broadcast GPU stats"""
     global gpu_monitor
@@ -559,26 +562,53 @@ async def gpu_monitor_loop():
 
     logger.info("GPU monitoring loop started")
 
+    stats_task: asyncio.Task | None = None
+    timeout_logged = False
+
     try:
         while True:
-            # Get current stats
-            stats = gpu_monitor.get_stats()
+            try:
+                # Run blocking stats collection off the event loop so a stalled
+                # jtop/nvidia-smi call never freezes HTTP, WebSocket, or WebRTC handling.
+                if stats_task is None or stats_task.done():
+                    stats_task = asyncio.create_task(asyncio.to_thread(gpu_monitor.get_stats))
 
-            # Update history with current stats
-            gpu_monitor.update_history(stats)
+                done, _ = await asyncio.wait({stats_task}, timeout=GPU_STATS_TIMEOUT_SECONDS)
+                if not done:
+                    if not timeout_logged:
+                        logger.warning(
+                            "GPU stats collection timed out after %.1fs; keeping WebUI responsive",
+                            GPU_STATS_TIMEOUT_SECONDS,
+                        )
+                        timeout_logged = True
+                    await asyncio.sleep(1.0)
+                    continue
 
-            # Add history to stats
-            stats["history"] = gpu_monitor.get_history()
+                timeout_logged = False
+                stats = stats_task.result()
+                stats_task = None
 
-            # Broadcast to all connected clients
-            broadcast_gpu_stats(stats)
+                # Update history with current stats
+                gpu_monitor.update_history(stats)
 
-            # Update every 0.25 seconds for detailed GPU monitoring
-            await asyncio.sleep(0.25)
+                # Add history to stats
+                stats["history"] = gpu_monitor.get_history()
+
+                # Broadcast to all connected clients
+                broadcast_gpu_stats(stats)
+
+                # Update every 0.25 seconds for detailed GPU monitoring
+                await asyncio.sleep(0.25)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                stats_task = None
+                logger.error(f"Error in GPU monitoring loop: {e}")
+                await asyncio.sleep(1.0)
     except asyncio.CancelledError:
+        if stats_task is not None and not stats_task.done():
+            stats_task.cancel()
         logger.info("GPU monitoring loop cancelled")
-    except Exception as e:
-        logger.error(f"Error in GPU monitoring loop: {e}")
 
 
 async def offer(request):
